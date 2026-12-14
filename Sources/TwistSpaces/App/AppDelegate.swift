@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var projectTagController: ProjectTagController?
     private var statusMenu: NSMenu?
     private var launchObserver: AnyCancellable?
+    private var desktopObserver: AnyCancellable?
     private var languageObserver: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -24,6 +25,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         })
         launchObserver = model.$isBusy.removeDuplicates().dropFirst().sink { [weak projectTagController] busy in
             projectTagController?.setPaused(busy)
+        }
+        desktopObserver = model.$launchProgress.sink { [weak projectTagController] progress in
+            guard let progress, progress.preparingDesktop else { return }
+            projectTagController?.suspendPanels(on: progress.target.displayID)
         }
         launchHUDController = WorkspaceLaunchHUDController(model: model)
         workspaceController = WorkspacePanelController(model: model, settings: settings)
@@ -43,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = item
         configureStatusMenu()
         controlController?.present()
+        NativeDesktopSession.syncDisplays()
         languageObserver = LanguageSettings.shared.$selection.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
             self?.configureMainMenu()
             self?.configureStatusMenu()
@@ -133,7 +139,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ApplicationUpdater.shared.isReplacing ? .terminateCancel : .terminateNow
     }
 
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        NativeDesktopSession.syncDisplays()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        NativeDesktopSession.closeDisplays()
         workspaceController?.stop()
         projectTagController?.stop()
     }

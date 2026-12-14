@@ -32,7 +32,7 @@ final class WorkspaceLaunchHUDController: NSWindowController {
         panel.setContentSize(Self.contentSize)
         self.hostingController = hostingController
         super.init(window: panel)
-        progressObserver = model.$launchProgress.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] progress in
+        progressObserver = model.$launchProgress.removeDuplicates().sink { [weak self] progress in
             self?.update(progress)
         }
     }
@@ -41,7 +41,7 @@ final class WorkspaceLaunchHUDController: NSWindowController {
     required init?(coder: NSCoder) { fatalError() }
 
     func update(_ progress: WorkspaceLaunchProgress?) {
-        guard let progress, let window, let screen = screen(for: progress.target.displayID) else {
+        guard let progress, !progress.preparingDesktop, let window, let screen = screen(for: progress.target.displayID) else {
             window?.orderOut(nil)
             return
         }

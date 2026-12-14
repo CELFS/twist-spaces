@@ -74,23 +74,31 @@ actor ProjectTagWindowDiscovery {
         return try? NativeWindowIdentity.resolve(number: number?.uint32Value, in: entries, pid: pid, frame: frame)
     }
 
-    func invalidPairs(_ launches: [ProjectTagLaunch]) -> [ProjectTagLaunch] {
-        guard !Task.isCancelled,
+    func validate(_ launches: [ProjectTagLaunch]) -> (invalid: [ProjectTagLaunch], visible: [ProjectTagLaunch]) {
+        guard !launches.isEmpty, !Task.isCancelled,
               let entries = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]] else { return [] }
+                as? [[String: Any]] else { return ([], []) }
         let displays = Self.activeDisplays()
         var frames: [CGWindowID: CGRect] = [:]
+        var visibleIDs = Set<CGWindowID>()
         for entry in entries {
             if let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value {
                 frames[id] = Self.windowBounds(entry)
+                if (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue == true {
+                    visibleIDs.insert(id)
+                }
             }
         }
-        return launches.filter { launch in
+        let invalid = launches.filter { launch in
             guard displays.contains(launch.displayID), let left = frames[launch.leftWindowID],
                   let right = frames[launch.rightWindowID] else { return true }
             return NativeSplitGeometry.percentage(left: left, right: right,
                                                   display: CGDisplayBounds(launch.displayID)) == nil
         }
+        let visible = launches.filter {
+            !invalid.contains($0) && visibleIDs.contains($0.leftWindowID) && visibleIDs.contains($0.rightWindowID)
+        }
+        return (invalid, visible)
     }
 
     private static func activeDisplays() -> [CGDirectDisplayID] {

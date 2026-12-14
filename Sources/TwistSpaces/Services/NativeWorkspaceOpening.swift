@@ -13,7 +13,8 @@ enum NativeWorkspaceOpening {
         if action == .newWindows {
             let target = try validateNewWindowTarget(target)
             desktop = try NativeDesktopSession(target: target)
-            progress?(WorkspaceLaunchProgress(workspaceName: workspace.name, target: target, phase: .openingWindows))
+            progress?(WorkspaceLaunchProgress(workspaceName: workspace.name, target: target, phase: .openingWindows,
+                                              preparingDesktop: true))
         }
         let service = NewWindowService.shared
         let baseProgress = target.map {
@@ -30,6 +31,7 @@ enum NativeWorkspaceOpening {
         let started = ContinuousClock.now
         do {
             try await desktop?.prepare()
+            if desktop != nil, let baseProgress { progress?(baseProgress) }
             for application in workspace.applications {
                 try Task.checkCancellation()
                 if !tokens.isEmpty { try await desktop?.ensureActive() }

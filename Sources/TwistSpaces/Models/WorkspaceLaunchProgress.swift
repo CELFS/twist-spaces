@@ -13,6 +13,7 @@ struct WorkspaceLaunchProgress: Equatable, Sendable {
     let workspaceName: String
     let target: NativeDisplayTarget
     let phase: WorkspaceLaunchPhase
+    var preparingDesktop = false
 
     var title: String {
         String(format: L10n.text("launch.progress.title"), workspaceName)

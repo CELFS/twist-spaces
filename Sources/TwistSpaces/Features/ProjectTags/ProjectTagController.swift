@@ -16,6 +16,7 @@ final class ProjectTagController: NSObject {
         var leftPanel: ProjectTagPanel?
         var rightPanel: ProjectTagPanel?
         var invalidSamples = 0
+        var awaitingReturn = false
         var leftHovered = false
         var rightHovered = false
 
@@ -50,6 +51,15 @@ final class ProjectTagController: NSObject {
     func setPaused(_ paused: Bool) {
         self.paused = paused
         updateMonitoring()
+    }
+
+    func suspendPanels(on displayID: CGDirectDisplayID) {
+        for session in sessions.values where session.launch.displayID == displayID {
+            let panels = [session.leftPanel, session.rightPanel].compactMap { $0 }
+            guard panels.contains(where: { $0.isVisible && $0.isOnActiveSpace }) else { continue }
+            session.awaitingReturn = true
+            for panel in panels { panel.orderOut(nil) }
+        }
     }
 
     private func updateMonitoring() {
@@ -118,14 +128,18 @@ final class ProjectTagController: NSObject {
         let launches = sessions.values.map(\.launch)
         scan = Task(priority: .utility) { [weak self, discovery] in
             let pairs = discover ? await discovery.currentPairs() : []
-            let invalid = launches.isEmpty ? [] : await discovery.invalidPairs(launches)
+            let validation = await discovery.validate(launches)
             guard let self, !Task.isCancelled else { return }
             self.scan = nil
             guard self.settings.projectTagsEnabled else { return }
             for launch in launches {
                 let key = PairKey(leftWindowID: launch.leftWindowID, rightWindowID: launch.rightWindowID)
                 guard let session = self.sessions[key], session.launch == launch else { continue }
-                session.invalidSamples = invalid.contains(launch) ? session.invalidSamples + 1 : 0
+                session.invalidSamples = validation.invalid.contains(launch) ? session.invalidSamples + 1 : 0
+                if session.awaitingReturn, validation.visible.contains(launch) {
+                    session.awaitingReturn = false
+                    self.updateVisibility(session)
+                }
                 if session.invalidSamples >= 3 {
                     self.close(session)
                     self.sessions[key] = nil
@@ -168,6 +182,7 @@ final class ProjectTagController: NSObject {
     }
 
     private func updateVisibility(_ session: Session) {
+        guard !session.awaitingReturn else { return }
         updateVisibility(session.leftPanel, projectName: session.launch.leftProjectName)
         updateVisibility(session.rightPanel, projectName: session.launch.rightProjectName)
     }

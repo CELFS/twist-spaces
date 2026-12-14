@@ -2,6 +2,38 @@ import CoreGraphics
 import Testing
 @testable import TwistSpaces
 
+@Test func splitDesktopWaitsForActivationAndBothOriginalWindowsToLeave() {
+    let start = ContinuousClock.now
+    var transition = DesktopTransition()
+    func step(_ ms: Int, active: Bool, onDesktop: Bool, originalVisible: Bool, revision: Int) -> DesktopTransition.Action {
+        transition.next(appActive: active, onTargetDesktop: onDesktop, originalVisible: originalVisible,
+                        revision: revision, now: start + .milliseconds(ms))
+    }
+    #expect(step(0, active: false, onDesktop: false, originalVisible: true, revision: 0) == .activate)
+    #expect(step(50, active: false, onDesktop: false, originalVisible: true, revision: 0) == .wait)
+    #expect(step(100, active: true, onDesktop: false, originalVisible: true, revision: 0) == .selectWindow)
+    #expect(step(200, active: true, onDesktop: true, originalVisible: true, revision: 1) == .wait)
+    #expect(step(300, active: true, onDesktop: true, originalVisible: false, revision: 1) == .wait)
+    #expect(step(400, active: true, onDesktop: true, originalVisible: false, revision: 2) == .wait)
+    #expect(step(500, active: true, onDesktop: true, originalVisible: false, revision: 2) == .ready)
+}
+
+@Test func ordinaryDesktopDoesNotTakeFocusAndUnchangedSplitCannotReportSuccess() {
+    let start = ContinuousClock.now
+    var ordinary = DesktopTransition()
+    var split = DesktopTransition()
+    let first = ordinary.next(appActive: false, onTargetDesktop: true, originalVisible: false, revision: 0, now: start)
+    let ready = ordinary.next(appActive: false, onTargetDesktop: true, originalVisible: false, revision: 0,
+                              now: start + .milliseconds(100))
+    #expect(first == .wait)
+    #expect(ready == .ready)
+    for seconds in 0...5 {
+        let result = split.next(appActive: true, onTargetDesktop: false, originalVisible: true,
+                                revision: 0, now: start + .seconds(seconds))
+        #expect(result == (seconds == 0 ? .selectWindow : .wait))
+    }
+}
+
 @Test @MainActor func supportedWindowCreationRemainsPreferred() async throws {
     var matched = false
     let token = try await WorkspaceWindowAcquisition.acquire(action: .newWindows, isRunning: true, create: {
