@@ -77,7 +77,7 @@ enum NativeSplitGeometry {
         return Int((left.width / (left.width + right.width) * 100).rounded())
     }
 
-    private static func coversFullscreenHeight(_ frame: CGRect, display: CGRect) -> Bool {
+    static func coversFullscreenHeight(_ frame: CGRect, display: CGRect) -> Bool {
         // Native fullscreen toolbars can be separate windows: one app's main AX/CG window
         // starts below its toolbar while its partner starts at the display's top edge.
         // Keep the existing 90-point top allowance, but validate BOTH windows independently.

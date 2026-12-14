@@ -1,48 +1,59 @@
 import AppKit
 import ApplicationServices
 
-@MainActor
-enum ProjectTagWindowDiscovery {
+actor ProjectTagWindowDiscovery {
     private struct Candidate {
         let windowID: CGWindowID
         let frame: CGRect
         let projectName: String?
     }
 
-    static func currentPairs() -> [ProjectTagLaunch] {
-        guard AccessibilityPermission.isTrusted else { return [] }
+    func currentPairs() async -> [ProjectTagLaunch] {
+        guard !Task.isCancelled, AccessibilityPermission.isTrusted else { return [] }
         let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         let windowEntries = entries.filter {
             ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0
                 && ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value != getpid()
         }
-        let visiblePIDs = Set(windowEntries.compactMap {
-            ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+        let displays = Self.activeDisplays()
+        // Eliminate ordinary desktop windows before sending AX requests to their owners.
+        let visiblePIDs = Set(windowEntries.compactMap { entry -> pid_t? in
+            guard let frame = Self.windowBounds(entry), displays.contains(where: {
+                NativeSplitGeometry.coversFullscreenHeight(frame, display: CGDisplayBounds($0))
+            }) else { return nil }
+            return (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
         })
-        let applications = NSWorkspace.shared.runningApplications.filter {
-            visiblePIDs.contains($0.processIdentifier) && $0.activationPolicy == .regular
+        guard !visiblePIDs.isEmpty, !Task.isCancelled else { return [] }
+        let applications = await MainActor.run {
+            NSWorkspace.shared.runningApplications.compactMap { app -> ApplicationSnapshot? in
+                guard visiblePIDs.contains(app.processIdentifier), app.activationPolicy == .regular,
+                      !app.isTerminated else { return nil }
+                return ApplicationSnapshot(pid: app.processIdentifier, name: app.localizedName ?? "",
+                                           bundleIdentifier: app.bundleIdentifier, bundlePath: app.bundleURL?.path)
+            }
         }
         var candidates: [Candidate] = []
         for application in applications {
-            candidates += fullscreenWindows(application, entries: windowEntries)
+            guard !Task.isCancelled else { return [] }
+            candidates += Self.fullscreenWindows(application, entries: windowEntries)
         }
-        return confirmedPairs(candidates)
+        return Self.confirmedPairs(candidates, displays: displays)
     }
 
-    private static func fullscreenWindows(_ application: NSRunningApplication,
+    private static func fullscreenWindows(_ application: ApplicationSnapshot,
                                           entries: [[String: Any]]) -> [Candidate] {
-        let app = AXUIElementCreateApplication(application.processIdentifier)
+        let app = AXUIElementCreateApplication(application.pid)
         _ = AXUIElementSetMessagingTimeout(app, 0.2)
         guard let windows = NativeAX.value(app, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-        let applicationName = application.localizedName ?? ""
         var usedIDs = Set<CGWindowID>()
         return windows.compactMap { window in
-            guard NativeAX.string(window, kAXRoleAttribute) == kAXWindowRole,
+            guard !Task.isCancelled, AXUIElementSetMessagingTimeout(window, 0.2) == .success,
+                  NativeAX.string(window, kAXRoleAttribute) == kAXWindowRole,
                   NativeAX.string(window, kAXSubroleAttribute) == kAXStandardWindowSubrole,
                   NativeAX.bool(window, "AXFullScreen"),
                   let frame = NativeAX.frame(window),
-                  let windowID = exactWindowID(window, pid: application.processIdentifier,
+                  let windowID = exactWindowID(window, pid: application.pid,
                                                frame: frame, entries: entries),
                   usedIDs.insert(windowID).inserted,
                   let entry = entries.first(where: {
@@ -51,7 +62,7 @@ enum ProjectTagWindowDiscovery {
             let title = NativeAX.string(window, kAXTitleAttribute) ?? ""
             return Candidate(windowID: windowID, frame: visibleFrame,
                              projectName: ProjectTagNameResolver.projectName(
-                                windowTitle: title, applicationName: applicationName,
+                                windowTitle: title, applicationName: application.name,
                                 bundleIdentifier: application.bundleIdentifier ?? ""
                              ))
         }
@@ -59,24 +70,40 @@ enum ProjectTagWindowDiscovery {
 
     private static func exactWindowID(_ window: AXUIElement, pid: pid_t, frame: CGRect,
                                       entries: [[String: Any]]) -> CGWindowID? {
-        if let number = NativeAX.value(window, "AXWindowNumber") as? NSNumber {
-            let windowID = number.uint32Value
-            if entries.contains(where: {
-                ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
-                    && ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
-            }) { return windowID }
-        }
-        let matches = NativeWindowIdentity.matchingIDs(in: entries, pid: pid, frame: frame)
-        return matches.count == 1 ? matches[0] : nil
+        let number = NativeAX.value(window, "AXWindowNumber") as? NSNumber
+        return try? NativeWindowIdentity.resolve(number: number?.uint32Value, in: entries, pid: pid, frame: frame)
     }
 
-    private static func confirmedPairs(_ candidates: [Candidate]) -> [ProjectTagLaunch] {
+    func invalidPairs(_ launches: [ProjectTagLaunch]) -> [ProjectTagLaunch] {
+        guard !Task.isCancelled,
+              let entries = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return [] }
+        let displays = Self.activeDisplays()
+        var frames: [CGWindowID: CGRect] = [:]
+        for entry in entries {
+            if let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value {
+                frames[id] = Self.windowBounds(entry)
+            }
+        }
+        return launches.filter { launch in
+            guard displays.contains(launch.displayID), let left = frames[launch.leftWindowID],
+                  let right = frames[launch.rightWindowID] else { return true }
+            return NativeSplitGeometry.percentage(left: left, right: right,
+                                                  display: CGDisplayBounds(launch.displayID)) == nil
+        }
+    }
+
+    private static func activeDisplays() -> [CGDirectDisplayID] {
         var displays = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(16, &displays, &count) == .success else { return [] }
+        return Array(displays.prefix(Int(count)))
+    }
+
+    private static func confirmedPairs(_ candidates: [Candidate], displays: [CGDirectDisplayID]) -> [ProjectTagLaunch] {
         var results: [ProjectTagLaunch] = []
         var usedIDs = Set<CGWindowID>()
-        for displayID in displays.prefix(Int(count)) {
+        for displayID in displays {
             let display = CGDisplayBounds(displayID)
             let visible = candidates.filter { NativeSplitGeometry.isOnDisplay($0.frame, display: display) }
             let possible = visible.flatMap { left in

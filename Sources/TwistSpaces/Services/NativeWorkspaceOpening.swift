@@ -27,7 +27,7 @@ enum NativeWorkspaceOpening {
         let started = ContinuousClock.now
         do {
             for application in workspace.applications {
-                phase = "acquire \(application.bundleIdentifier)"
+                phase = "acquire"
                 guard let url = urls[application.id] else { throw NativeSplitError.windowMissing }
                 let running = NewWindowOperation().running(url)
                 #if DEBUG
@@ -38,10 +38,10 @@ enum NativeWorkspaceOpening {
                         guard let running else { throw NativeSplitError.windowMissing }
                         return try await service.createWindowToken(in: running)
                     }, openAndMatch: {
-                        phase = "launch \(application.bundleIdentifier)"
+                        phase = "launch"
                         try await WorkspaceLauncher.openApplication(url)
-                        guard let current = NewWindowOperation().running(url) else { throw NativeSplitError.windowMissing }
-                        phase = "capture \(application.bundleIdentifier)"
+                        let current = try await waitForApplication(at: url)
+                        phase = "capture"
                         // A normal launch may restore several windows. Match the actual focused window,
                         // not an arbitrary first window or an assumption that one process has one window.
                         return try await service.captureFocusedWindow(in: current, requireSingle: false)
@@ -52,6 +52,7 @@ enum NativeWorkspaceOpening {
                 }
             }
             phase = "validate pair"
+            guard tokens.count == 2 else { throw NativeSplitError.windowMissing }
             if let target, action == .newWindows {
                 progress?(WorkspaceLaunchProgress(workspaceName: workspace.name, target: target, phase: .waitingForApplications))
             }
@@ -78,9 +79,7 @@ enum NativeWorkspaceOpening {
             await service.release(tokens)
             return .splitApplied(split.percentage)
         } catch {
-            #if DEBUG
-            Logger(subsystem: "local.twist-spaces", category: "WindowOpening").error("Workspace failed id=\(workspace.id) phase=\(phase, privacy: .public) elapsed=\(String(describing: started.duration(to: .now)), privacy: .public) error=\(error.localizedDescription, privacy: .public)")
-            #endif
+            Logger(subsystem: "local.twist-spaces", category: "WindowOpening").error("Workspace failed id=\(workspace.id) phase=\(phase, privacy: .public) elapsed=\(String(describing: started.duration(to: .now)), privacy: .public) error=\(error.localizedDescription, privacy: .private)")
             // Report only windows that still validate now, not stale tokens or a guessed match.
             let matches = try? await service.matchedWindows(tokens)
             await service.release(tokens)
@@ -89,6 +88,15 @@ enum NativeWorkspaceOpening {
             }
             throw error
         }
+    }
+
+    private static func waitForApplication(at url: URL) async throws -> ApplicationSnapshot {
+        let operation = NewWindowOperation()
+        let observation = WindowObservation(timeout: .seconds(2))
+        repeat {
+            if let current = operation.running(url) { return current }
+        } while try await observation.wait()
+        throw NativeSplitError.windowMissing
     }
 
     static func validateNewWindowTarget(_ target: NativeDisplayTarget?) throws -> NativeDisplayTarget {

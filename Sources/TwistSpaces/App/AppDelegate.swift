@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launchHUDController: WorkspaceLaunchHUDController?
     private var projectTagController: ProjectTagController?
     private var statusMenu: NSMenu?
+    private var launchObserver: AnyCancellable?
     private var languageObserver: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -21,6 +22,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        projectTag: { [weak projectTagController] launch in
             projectTagController?.show(launch)
         })
+        launchObserver = model.$isBusy.removeDuplicates().dropFirst().sink { [weak projectTagController] busy in
+            projectTagController?.setPaused(busy)
+        }
         launchHUDController = WorkspaceLaunchHUDController(model: model)
         workspaceController = WorkspacePanelController(model: model, settings: settings)
         controlController = WorkspaceControlController(model: model, settings: settings, showPanel: { [weak self] in

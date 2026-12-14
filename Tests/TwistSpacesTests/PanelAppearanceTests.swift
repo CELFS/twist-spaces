@@ -216,6 +216,25 @@ import Testing
     #expect(replicas.count == 4)
     #expect(replicas.last?.isVisible == true)
 
+    let pointer = NSEvent.mouseLocation
+    let surrounding = CGRect(x: pointer.x - 5000, y: pointer.y - 5000, width: 10000, height: 10000)
+    displays[0] = WorkspacePanelDisplay(id: 1, frame: surrounding.offsetBy(dx: 12000, dy: 0),
+                                        visibleFrame: displays[0].visibleFrame)
+    displays[1] = WorkspacePanelDisplay(id: 3, frame: surrounding, visibleFrame: displays[1].visibleFrame)
+    let overlay = try #require(replicas.last)
+    controller.present()
+    #expect(overlay.level == .floating)
+    let desktopCount = primary.desktopCount
+    controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: primary))
+    #expect(primary.desktopCount == desktopCount)
+    overlay.recordedVisible = false
+    controller.toggle()
+    #expect(overlay.frontCount == 2)
+    #expect(overlay.isVisible)
+    controller.reconcilePinnedDisplays()
+    #expect(replicas.last?.level == .floating)
+    #expect(!overlay.isVisible)
+
     settings.isPinned = false
     try await Task.sleep(for: .milliseconds(30))
     #expect(replicas.allSatisfy { !$0.isVisible })
@@ -530,4 +549,33 @@ import Testing
     model.controlTab = .display
     try preview(WorkspaceControlView(model: model, settings: settings, showPanel: {})
         .frame(width: 801, height: 540).background(Color(nsColor: .windowBackgroundColor)), name: "display")
+}
+
+@Test func edgeRetriesOnlyAFailedPresentationAndResetsOnDisplayChange() {
+    var edge = PanelEdgeTrigger()
+    var calls = 0
+    let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+    let start = ContinuousClock.now
+    func sample(_ frame: CGRect?, _ milliseconds: Int, succeeds: Bool = false) {
+        edge.update(screen: frame, delay: .milliseconds(500), now: start + .milliseconds(milliseconds)) {
+            calls += 1
+            return succeeds
+        }
+    }
+    sample(screen, 0)
+    sample(screen, 499)
+    #expect(calls == 0)
+    sample(screen, 500)
+    sample(screen, 1000)
+    sample(screen, 1500)
+    #expect(calls == 2)
+    let secondary = screen.offsetBy(dx: screen.width, dy: 0)
+    sample(secondary, 1600)
+    sample(secondary, 2100, succeeds: true)
+    sample(secondary, 2700)
+    #expect(calls == 3)
+    sample(nil, 2800)
+    sample(secondary, 2900)
+    sample(secondary, 3400, succeeds: true)
+    #expect(calls == 4)
 }

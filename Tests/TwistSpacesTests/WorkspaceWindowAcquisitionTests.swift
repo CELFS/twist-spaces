@@ -92,7 +92,10 @@ import Testing
 }
 
 @Test @MainActor func singleDisplayFullscreenLaunchRemainsAvailableForNormalization() throws {
-    let target = NativeDisplayTarget(displayID: CGMainDisplayID(), supportsIndependentSpaces: true,
-                                     startsFromSingleDisplayFullscreen: true)
+    let target = NativeDisplayTarget(displayID: CGMainDisplayID(), supportsIndependentSpaces: true)
     #expect(try NativeWorkspaceOpening.validateNewWindowTarget(target) == target)
+    let matches = [MatchedWindow(applicationName: "Left", title: "", isFullscreen: true),
+                   MatchedWindow(applicationName: "Right", title: "", isFullscreen: false)]
+    #expect(NativeWorkspaceOpening.preservedLayoutResult(matches, origins: [.created, .matched]) == nil)
+    #expect(NativeWorkspaceOpening.preservedLayoutResult(matches, origins: [.matched, .created]) != nil)
 }

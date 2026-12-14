@@ -31,9 +31,8 @@ actor NewWindowService {
         let application: ApplicationSnapshot
         let element: AXUIElement
         let origin: NativeWindowOrigin
-        let capturedAt: Date
-        var windowID: CGWindowID? = nil
-        var existingWindowIDs: Set<CGWindowID>? = nil
+        let capturedAt: ContinuousClock.Instant
+        let windowID: CGWindowID
     }
     var capturedWindows: [NativeWindowToken: CapturedWindow] = [:]
     private var nextWindowToken = 1
@@ -52,16 +51,9 @@ actor NewWindowService {
             #endif
         }
         guard AccessibilityPermission.isTrusted else { throw NewWindowError.permissionRequired }
-        guard await isCurrent(application) else { throw NewWindowError.unavailable }
-        // Reuse the existing bounded Cursor compatibility recovery, without another permission prompt.
-        let report = await inspector.inspect(application)
-        phase = "inspect trusted=\(report.accessibilityTrusted) error=\(String(describing: report.windowsErrorCode)) count=\(report.windows.count)"
-        guard report.accessibilityTrusted, report.windowsErrorCode == nil else { throw NewWindowError.readFailed }
-        let app = AXUIElementCreateApplication(application.pid)
-        guard AXUIElementSetMessagingTimeout(app, 0.5) == .success else { throw NewWindowError.readFailed }
-        let before = try windows(of: app)
-        phase = "menu beforeCount=\(before.count)"
-        let command = try newWindowItem(in: app)
+        let app = try await prepareApplication(application)
+        phase = "menu"
+        let command = try await newWindowItem(in: app)
         phase = "activate"
         try await NewWindowExecution.prepare(isCurrent: {
             await self.isCurrent(application)
@@ -69,38 +61,38 @@ actor NewWindowService {
             await MainActor.run { NSRunningApplication(processIdentifier: application.pid)?.activate(options: []) ?? false }
         })
         // Snapshot before our single command: old windows may have identical frames, even off screen.
-        let beforeWindowIDs = windowServerIDs(for: application.pid)
+        let before = try await initialWindows(of: app)
+        guard await isCurrent(application) else { throw NewWindowError.unavailable }
+        guard let beforeWindowIDs = windowServerIDs(for: application.pid) else { throw NewWindowError.readFailed }
+        try Task.checkCancellation()
         let result = AXUIElementPerformAction(command, kAXPressAction as CFString)
         phase = "command result=\(result.rawValue)"
         // CannotComplete can mean the target handled the action but did not reply in time. Never retry it.
         guard result == .success || result == .cannotComplete else { throw NewWindowError.unconfirmed }
-        for _ in 0..<20 {
-            try await Task.sleep(for: .milliseconds(250))
+        let observation = WindowObservation(timeout: .seconds(5), interval: .milliseconds(150))
+        while try await observation.wait() {
             guard await isCurrent(application) else { throw NewWindowError.unavailable }
             if let current = try? windows(of: app) {
                 let created = current.filter { candidate in !before.contains(where: { CFEqual($0, candidate) }) }
-                phase = "observe beforeAX=\(before.count) currentAX=\(current.count) newAX=\(created.count) newCG=\(windowServerIDs(for: application.pid).subtracting(beforeWindowIDs).count)"
+                phase = "observe beforeAX=\(before.count) currentAX=\(current.count) newAX=\(created.count) priorCG=\(beforeWindowIDs.count)"
                 guard created.count <= 1 else { throw NativeSplitError.ambiguousWindow }
                 if let window = created.first {
-                    let captured = CapturedWindow(application: application, element: window, origin: .created,
-                                                  capturedAt: Date())
                     // AX and WindowServer publish a new window asynchronously. Preserve the creation
                     // snapshot even if its geometry is not ready yet; never issue another command.
-                    let id = try? windowID(captured, excluding: beforeWindowIDs)
-                    phase = "created id=\(String(describing: id))"
-                    return capture(window, application: application, windowID: id, existingWindowIDs: beforeWindowIDs)
+                    guard let id = try? windowID(window, pid: application.pid, excluding: beforeWindowIDs) else { continue }
+                    phase = "created id=\(id)"
+                    return capture(window, application: application, windowID: id)
                 }
                 // Some apps expose their focused document before listing it in AXWindows.
                 // Accept it only when it maps to one window created by this exact request.
                 if let focused = NativeAX.element(app, kAXFocusedWindowAttribute) {
                     phase += " focusedRole=\(NativeAX.string(focused, kAXRoleAttribute) ?? "nil") focusedSubrole=\(NativeAX.string(focused, kAXSubroleAttribute) ?? "nil")"
-                    let candidate = CapturedWindow(application: application, element: focused, origin: .created,
-                                                   capturedAt: Date())
-                    if NewWindowCommand.isStandardWindow(role: NativeAX.string(focused, kAXRoleAttribute),
+                    if !before.contains(where: { CFEqual($0, focused) }),
+                       NewWindowCommand.isStandardWindow(role: NativeAX.string(focused, kAXRoleAttribute),
                                                          subrole: NativeAX.string(focused, kAXSubroleAttribute)),
-                       let id = try? windowID(candidate, excluding: beforeWindowIDs), !beforeWindowIDs.contains(id) {
+                       let id = try? windowID(focused, pid: application.pid, excluding: beforeWindowIDs) {
                         phase = "created focused id=\(id)"
-                        return capture(focused, application: application, windowID: id, existingWindowIDs: beforeWindowIDs)
+                        return capture(focused, application: application, windowID: id)
                     }
                 }
             } else {
@@ -118,14 +110,12 @@ actor NewWindowService {
         }
     }
 
-    private func capture(_ window: AXUIElement, application: ApplicationSnapshot, windowID: CGWindowID? = nil,
-                         existingWindowIDs: Set<CGWindowID>? = nil,
+    private func capture(_ window: AXUIElement, application: ApplicationSnapshot, windowID: CGWindowID,
                          origin: NativeWindowOrigin = .created) -> NativeWindowToken {
         let token = NativeWindowToken(value: nextWindowToken)
         nextWindowToken += 1
         capturedWindows[token] = CapturedWindow(application: application, element: window, origin: origin,
-                                               capturedAt: Date(), windowID: windowID,
-                                               existingWindowIDs: existingWindowIDs)
+                                               capturedAt: .now, windowID: windowID)
         return token
     }
 
@@ -138,32 +128,72 @@ actor NewWindowService {
             #endif
         }
         guard AccessibilityPermission.isTrusted else { throw NewWindowError.permissionRequired }
-        _ = await inspector.inspect(application)
-        let app = AXUIElementCreateApplication(application.pid)
-        _ = AXUIElementSetMessagingTimeout(app, 0.5)
-        for attempt in 0..<20 {
+        let app = try await prepareApplication(application)
+        let observation = WindowObservation(timeout: .seconds(4))
+        var attempt = 0
+        var lastError: any Error = NativeSplitError.windowMissing
+        var previous: AXUIElement?
+        repeat {
+            try Task.checkCancellation()
+            attempt += 1
             phase = "read attempt=\(attempt)"
             guard await isCurrent(application) else { throw NativeSplitError.windowMissing }
-            let current = try windows(of: app)
+            guard let current = try? windows(of: app) else {
+                previous = nil
+                lastError = NewWindowError.readFailed
+                continue
+            }
             phase = "observe attempt=\(attempt) count=\(current.count)"
             #if DEBUG
             let focused = NativeAX.element(app, kAXFocusedWindowAttribute)
-            let cgCount = windowServerIDs(for: application.pid).count
+            let cgCount = windowServerIDs(for: application.pid)?.count ?? -1
             Logger(subsystem: "local.twist-spaces", category: "WindowOpening").notice("Capture sample pid=\(application.pid) attempt=\(attempt) standardWindows=\(current.count) cgWindows=\(cgCount) focused=\(focused != nil) focusedRole=\(focused.flatMap { NativeAX.string($0, kAXRoleAttribute) } ?? "nil", privacy: .public) focusedSubrole=\(focused.flatMap { NativeAX.string($0, kAXSubroleAttribute) } ?? "nil", privacy: .public)")
             #endif
             if requireSingle, current.count > 1 { throw NativeSplitError.ambiguousWindow }
+            let selected: AXUIElement
             if !requireSingle, let focused = NativeAX.element(app, kAXFocusedWindowAttribute),
                current.contains(where: { CFEqual($0, focused) }) {
+                selected = focused
                 phase += " selected=focused"
-                return capture(focused, application: application, origin: .matched)
-            }
-            if current.count == 1 {
+            } else if current.count == 1 {
+                selected = current[0]
                 phase += " selected=single"
-                return capture(current[0], application: application, origin: .matched)
+            } else {
+                previous = nil
+                lastError = current.isEmpty ? NativeSplitError.windowMissing : NativeSplitError.ambiguousWindow
+                continue
             }
-            try await Task.sleep(for: .milliseconds(100))
+            // Bind before activating the next application, while this window still has focus.
+            lastError = NativeSplitError.windowNotReady
+            defer { previous = selected }
+            guard let previous, CFEqual(previous, selected) else { continue }
+            do {
+                let id = try windowID(selected, pid: application.pid)
+                return capture(selected, application: application, windowID: id, origin: .matched)
+            } catch { lastError = error }
+        } while try await observation.wait()
+        throw lastError
+    }
+
+    private func prepareApplication(_ application: ApplicationSnapshot) async throws -> AXUIElement {
+        try Task.checkCancellation()
+        guard await isCurrent(application) else { throw NewWindowError.unavailable }
+        let app = AXUIElementCreateApplication(application.pid)
+        guard AXUIElementSetMessagingTimeout(app, 0.5) == .success else { throw NewWindowError.readFailed }
+        // Reuse the existing bounded Cursor compatibility recovery, without another permission prompt.
+        if CursorAccessibility.supports(application) {
+            let raw = try await initialWindows(of: app)
+            if raw.isEmpty { await inspector.prepareEmptyCursor(application) }
         }
-        throw NativeSplitError.ambiguousWindow
+        return app
+    }
+
+    private func initialWindows(of app: AXUIElement) async throws -> [AXUIElement] {
+        let observation = WindowObservation(timeout: .seconds(2))
+        repeat {
+            if let windows = try? windows(of: app, standardOnly: false) { return windows }
+        } while try await observation.wait()
+        throw NewWindowError.readFailed
     }
 
     func release(_ tokens: [NativeWindowToken]) { for token in tokens { capturedWindows[token] = nil } }
@@ -177,16 +207,17 @@ actor NewWindowService {
 
     func matchedWindows(_ tokens: [NativeWindowToken]) async throws -> [MatchedWindow] {
         var elements: [AXUIElement] = []
+        var ids = Set<CGWindowID>()
         var matches: [MatchedWindow] = []
         for token in tokens {
             let window = try await validatedWindow(token)
-            guard !elements.contains(where: { CFEqual($0, window.element) }) else {
+            guard ids.insert(window.windowID).inserted, !elements.contains(where: { CFEqual($0, window.element) }) else {
                 throw NativeSplitError.ambiguousWindow
             }
             elements.append(window.element)
             matches.append(MatchedWindow(applicationName: window.application.name,
                                          title: NativeAX.string(window.element, kAXTitleAttribute) ?? "",
-                                         isFullscreen: NativeAX.bool(window.element, "AXFullScreen")))
+                                         isFullscreen: try await fullscreenState(window)))
         }
         #if DEBUG
         if tokens.count == 2, let left = capturedWindows[tokens[0]], let right = capturedWindows[tokens[1]] {
@@ -196,17 +227,35 @@ actor NewWindowService {
         return matches
     }
 
+    func fullscreenState(_ window: CapturedWindow) async throws -> Bool {
+        let observation = WindowObservation(timeout: .seconds(2))
+        repeat {
+            if let fullscreen = NativeAX.fullscreen(window.element) { return fullscreen }
+            guard await isCurrent(window.application) else { throw NativeSplitError.windowMissing }
+        } while try await observation.wait()
+        throw NewWindowError.readFailed
+    }
+
     func validatedWindow(_ token: NativeWindowToken) async throws -> CapturedWindow {
         guard let captured = capturedWindows[token], await isCurrent(captured.application) else { throw NativeSplitError.windowMissing }
         let app = AXUIElementCreateApplication(captured.application.pid)
         _ = AXUIElementSetMessagingTimeout(app, 0.5)
-        let listed = try windows(of: app).contains(where: { CFEqual($0, captured.element) })
-        let focused = NativeAX.element(app, kAXFocusedWindowAttribute).map { CFEqual($0, captured.element) } == true
-        guard listed || (captured.windowID != nil && focused) else { throw NativeSplitError.windowMissing }
-        return captured
+        let observation = WindowObservation(timeout: .seconds(2))
+        repeat {
+            try Task.checkCancellation()
+            // Identity was bound while creating this exact AX window, before another app took focus.
+            if windowServerIDs(for: captured.application.pid)?.contains(captured.windowID) == true,
+               let current = try? windows(of: app, standardOnly: false) {
+                if current.contains(where: { CFEqual($0, captured.element) }) { return captured }
+                if let focused = NativeAX.element(app, kAXFocusedWindowAttribute),
+                   CFEqual(focused, captured.element) { return captured }
+            }
+            guard await isCurrent(captured.application) else { throw NativeSplitError.windowMissing }
+        } while try await observation.wait()
+        throw NativeSplitError.windowMissing
     }
 
-    private func windows(of app: AXUIElement) throws -> [AXUIElement] {
+    private func windows(of app: AXUIElement, standardOnly: Bool = true) throws -> [AXUIElement] {
         var raw: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw)
         guard result == .success, let windows = raw as? [AXUIElement] else {
@@ -215,8 +264,10 @@ actor NewWindowService {
             #endif
             throw NewWindowError.readFailed
         }
+        guard standardOnly else { return windows }
         let standard = windows.filter {
-            NewWindowCommand.isStandardWindow(role: string(kAXRoleAttribute, of: $0), subrole: string(kAXSubroleAttribute, of: $0))
+            _ = AXUIElementSetMessagingTimeout($0, 0.5)
+            return NewWindowCommand.isStandardWindow(role: NativeAX.string($0, kAXRoleAttribute), subrole: NativeAX.string($0, kAXSubroleAttribute))
         }
         #if DEBUG
         if standard.isEmpty {
@@ -227,27 +278,42 @@ actor NewWindowService {
         return standard
     }
 
-    private func newWindowItem(in app: AXUIElement) throws -> AXUIElement {
+    private func newWindowItem(in app: AXUIElement) async throws -> AXUIElement {
+        let observation = WindowObservation(timeout: .seconds(3))
+        repeat {
+            try Task.checkCancellation()
+            do { return try readNewWindowItem(in: app) }
+            catch NewWindowError.readFailed { continue }
+        } while try await observation.wait()
+        throw NewWindowError.readFailed
+    }
+
+    private func readNewWindowItem(in app: AXUIElement) throws -> AXUIElement {
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &raw) == .success,
+        let status = AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &raw)
+        if status == .cannotComplete || status == .noValue { throw NewWindowError.readFailed }
+        guard status == .success,
               let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { throw NewWindowError.unsupported }
         // CF type identity was checked before this bridged cast.
         var queue: [(AXUIElement, Int)] = [(raw as! AXUIElement, 0)]
         var candidates: [AXUIElement] = []
         var index = 0
-        let deadline = Date().addingTimeInterval(3)
-        while index < queue.count && index < 400 && Date() < deadline {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while index < queue.count && index < 400 && ContinuousClock.now < deadline {
             let (element, depth) = queue[index]
             index += 1
-            if string(kAXRoleAttribute, of: element) == kAXMenuItemRole,
-               let title = string(kAXTitleAttribute, of: element), NewWindowCommand.matches(title) {
+            try Task.checkCancellation()
+            _ = AXUIElementSetMessagingTimeout(element, 0.5)
+            if try menuString(kAXRoleAttribute, of: element) == kAXMenuItemRole,
+               let title = try menuString(kAXTitleAttribute, of: element), NewWindowCommand.matches(title) {
                 candidates.append(element)
             }
             // Only top-level menu commands qualify; do not descend into profiles or recent documents.
             if depth < 3 {
                 var children: CFTypeRef?
-                if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,
-                   let children = children as? [AXUIElement] {
+                let status = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children)
+                if status == .cannotComplete || status == .invalidUIElement { throw NewWindowError.readFailed }
+                if status == .success, let children = children as? [AXUIElement] {
                     guard queue.count + children.count <= 400 else { throw NewWindowError.readFailed }
                     queue += children.map { ($0, depth + 1) }
                 }
@@ -261,16 +327,18 @@ actor NewWindowService {
         guard let command = candidates.first else { throw NewWindowError.unsupported }
         var enabled: CFTypeRef?
         guard AXUIElementCopyAttributeValue(command, kAXEnabledAttribute as CFString, &enabled) == .success,
-              (enabled as? NSNumber)?.boolValue == true else { throw NewWindowError.disabled }
+              let isEnabled = (enabled as? NSNumber)?.boolValue else { throw NewWindowError.readFailed }
+        guard isEnabled else { throw NewWindowError.disabled }
         var actions: CFArray?
-        guard AXUIElementCopyActionNames(command, &actions) == .success,
-              (actions as? [String])?.contains(kAXPressAction) == true else { throw NewWindowError.unsupported }
+        guard AXUIElementCopyActionNames(command, &actions) == .success else { throw NewWindowError.readFailed }
+        guard (actions as? [String])?.contains(kAXPressAction) == true else { throw NewWindowError.unsupported }
         return command
     }
 
-    private func string(_ attribute: String, of element: AXUIElement) -> String? {
+    private func menuString(_ attribute: String, of element: AXUIElement) throws -> String? {
         var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success else { return nil }
+        let status = AXUIElementCopyAttributeValue(element, attribute as CFString, &raw)
+        if status == .cannotComplete || status == .invalidUIElement { throw NewWindowError.readFailed }
         return raw as? String
     }
 }

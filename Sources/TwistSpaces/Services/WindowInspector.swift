@@ -16,10 +16,18 @@ actor WindowInspector {
         }
     }
 
+    func prepareEmptyCursor(_ application: ApplicationSnapshot) async {
+        let result = await enableCursorAccessibility(application)
+        if result.status == .succeeded { try? await Task.sleep(for: .milliseconds(200)) }
+    }
+
     // This internal compatibility step only follows a successful but empty Cursor window read.
     private func enableCursorAccessibility(_ application: ApplicationSnapshot) async -> CursorAccessibilityResult {
-        let currentApplication = await MainActor.run {
-            ApplicationCatalog.runningApplications().first { $0.pid == application.pid }
+        let currentApplication = await MainActor.run { () -> ApplicationSnapshot? in
+            guard let app = NSRunningApplication(processIdentifier: application.pid),
+                  app.activationPolicy == .regular, !app.isTerminated else { return nil }
+            return ApplicationSnapshot(pid: app.processIdentifier, name: app.localizedName ?? "",
+                                       bundleIdentifier: app.bundleIdentifier, bundlePath: app.bundleURL?.path)
         }
         return CursorAccessibility.enable(
             application,

@@ -31,9 +31,12 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
     private var pinObserver: AnyCancellable?
     private var secondaryPanels: [CGDirectDisplayID: NSPanel] = [:]
     private var primaryDisplayID: CGDirectDisplayID?
-    private weak var overlayWindow: NSWindow?
-    private enum Presentation { case hidden, desktop, overlay }
+    private enum Presentation: Equatable { case hidden, desktop, overlay(NSWindow) }
     private var presentation: Presentation = .hidden
+    private var overlayWindow: NSWindow? {
+        guard case .overlay(let panel) = presentation else { return nil }
+        return panel
+    }
 
     init(model: WorkspaceViewModel, settings: PanelSettings,
          displayProvider: @escaping @MainActor () -> [WorkspacePanelDisplay] = WorkspacePanelDisplay.active,
@@ -46,7 +49,10 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
         super.init(window: panel)
         installContent(on: panel)
 
-        triggers.show = { [weak self] in self?.present() }
+        triggers.show = { [weak self] in
+            self?.present()
+            return self?.overlayWindow?.isVisible == true
+        }
         triggers.toggle = { [weak self] in self?.toggle() }
         triggers.shortcutFailed = { [weak self] in self?.model.error = L10n.text("panel.shortcutFailed") }
         triggers.configure(settings)
@@ -127,25 +133,23 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
             presentPinnedPanel()
             return
         }
-        presentation = .overlay
-        overlayWindow = window
+        guard let window else { return }
         configureOverlay(window, on: preferredDisplay(followsPointer: true))
     }
 
-    private func presentPinnedPanel() {
+    private func presentPinnedPanel(on displayTarget: WorkspacePanelDisplay? = nil) {
         ensurePinnedPanelsMatchDisplays()
-        let targetDisplay = preferredDisplay(followsPointer: true)
+        let targetDisplay = displayTarget ?? preferredDisplay(followsPointer: true)
         guard let panel = targetDisplay.flatMap({ panel(for: $0.id) }) ?? window else { return }
         if let previous = overlayWindow, previous !== panel {
+            presentation = .desktop
             configureDesktop(previous, on: display(for: previous))
         }
-        presentation = .overlay
-        overlayWindow = panel
         configureOverlay(panel, on: targetDisplay ?? display(for: panel))
     }
 
-    private func configureOverlay(_ panel: NSWindow?, on display: WorkspacePanelDisplay?) {
-        guard let panel else { return }
+    private func configureOverlay(_ panel: NSWindow, on display: WorkspacePanelDisplay?) {
+        presentation = .overlay(panel)
         (panel as? NSPanel)?.isFloatingPanel = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
         panel.level = .floating
@@ -221,11 +225,10 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
     private func pinAcrossDisplays(preferred: WorkspacePanelDisplay? = nil) {
         guard let primaryPanel = window else { return }
         let displays = displayProvider()
+        presentation = .desktop
         removeSecondaryPanels()
-        overlayWindow = nil
         guard !displays.isEmpty else {
             primaryDisplayID = nil
-            presentation = .desktop
             configureDesktop(primaryPanel, on: nil)
             return
         }
@@ -233,7 +236,6 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
             displays.first { $0.id == preferred.id }
         } ?? preferredDisplay(followsPointer: false) ?? displays[0]
         primaryDisplayID = primaryDisplay.id
-        presentation = .desktop
         configureDesktop(primaryPanel, on: primaryDisplay)
         for display in displays where display.id != primaryDisplay.id {
             let panel = panelFactory()
@@ -252,13 +254,19 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
     }
 
     func toggle() {
-        if presentation == .overlay, window?.isVisible == true { collapse() } else { present() }
+        guard let overlayWindow, overlayWindow.isVisible else { present(); return }
+        if let target = preferredDisplay(followsPointer: true) {
+            let onTarget = settings.isPinned
+                ? panel(for: target.id) === overlayWindow
+                : target.frame.contains(CGPoint(x: overlayWindow.frame.midX, y: overlayWindow.frame.midY))
+            if !onTarget { present(); return }
+        }
+        collapse()
     }
 
     func collapse() {
         // Set the state first: resigning key during orderOut must not restore a pinned panel.
         presentation = .hidden
-        overlayWindow = nil
         window?.orderOut(nil)
         removeSecondaryPanels()
         primaryDisplayID = nil
@@ -266,15 +274,11 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         // Only display panels collapse. Editing remains in the independent control window.
-        guard presentation != .hidden else { return }
-        if settings.isPinned, let panel = notification.object as? NSWindow,
-           panel === window || secondaryPanels.values.contains(where: { $0 === panel }) {
+        guard let panel = notification.object as? NSWindow, panel === overlayWindow else { return }
+        if settings.isPinned {
+            presentation = .desktop
             configureDesktop(panel, on: display(for: panel))
-            if overlayWindow === panel {
-                overlayWindow = nil
-                presentation = .desktop
-            }
-        } else if !settings.isPinned {
+        } else {
             collapse()
         }
     }
@@ -286,8 +290,11 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
     func reconcilePinnedDisplays() {
         guard presentation != .hidden else { return }
         if settings.isPinned {
+            let wasVisible = overlayWindow?.isVisible == true
+            let target = overlayWindow.flatMap { display(for: $0) }
             let preferred = primaryDisplayID.flatMap { id in displayProvider().first { $0.id == id } }
             pinAcrossDisplays(preferred: preferred)
+            if wasVisible { presentPinnedPanel(on: target) }
         } else {
             positionPrimary(followsPointer: false)
         }

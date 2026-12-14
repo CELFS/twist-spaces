@@ -10,6 +10,9 @@ enum NativeAX {
     }
     static func string(_ element: AXUIElement, _ name: String) -> String? { value(element, name) as? String }
     static func bool(_ element: AXUIElement, _ name: String) -> Bool { (value(element, name) as? NSNumber)?.boolValue == true }
+    static func fullscreen(_ element: AXUIElement) -> Bool? {
+        (value(element, "AXFullScreen") as? NSNumber)?.boolValue
+    }
     static func element(_ element: AXUIElement, _ name: String) -> AXUIElement? {
         guard let result = value(element, name), CFGetTypeID(result) == AXUIElementGetTypeID() else { return nil }
         return (result as! AXUIElement)
@@ -60,20 +63,32 @@ enum NativeAX {
         guard AXValueGetValue(position, .cgPoint, &point), AXValueGetValue(size, .cgSize, &dimensions) else { return nil }
         return CGRect(origin: point, size: dimensions)
     }
-    static func descendants(_ root: AXUIElement, depth: Int = 6) throws -> [(element: AXUIElement, path: [String])] {
+    struct MenuItem {
+        let element: AXUIElement
+        let title: String
+        let path: [String]
+    }
+
+    static func menuItems(_ root: AXUIElement, depth: Int = 6) throws -> [MenuItem] {
         var queue: [(AXUIElement, [String], Int)] = [(root, [], 0)]
-        var result: [(AXUIElement, [String])] = []
+        var result: [MenuItem] = []
         var index = 0
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = ContinuousClock.now + .seconds(2)
         while index < queue.count {
-            guard index < 800, Date() < deadline else { throw NativeSplitError.selectionUnavailable }
+            try Task.checkCancellation()
+            guard index < 800, ContinuousClock.now < deadline else { throw NativeSplitError.menuUnavailable }
             let (element, ancestors, level) = queue[index]
             index += 1
-            let labels = [kAXTitleAttribute, kAXDescriptionAttribute].compactMap { string(element, $0) }
-            result.append((element, ancestors))
+            _ = AXUIElementSetMessagingTimeout(element, 0.5)
+            let title = string(element, kAXTitleAttribute)
+            if let title, string(element, kAXRoleAttribute) == kAXMenuItemRole {
+                result.append(MenuItem(element: element, title: title, path: ancestors))
+            }
             if level < depth {
                 let next = children(element)
-                guard queue.count + next.count <= 800 else { throw NativeSplitError.selectionUnavailable }
+                guard !next.isEmpty else { continue }
+                guard queue.count + next.count <= 800 else { throw NativeSplitError.menuUnavailable }
+                let labels = [title, string(element, kAXDescriptionAttribute)].compactMap { $0 }
                 queue += next.map { ($0, ancestors + labels, level + 1) }
             }
         }

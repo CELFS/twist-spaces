@@ -28,7 +28,10 @@ final class ProjectTagController: NSObject {
     private var sessions: [PairKey: Session] = [:]
     private var settingsObserver: AnyCancellable?
     private var timer: Timer?
+    private let discovery = ProjectTagWindowDiscovery()
+    private var scan: Task<Void, Never>?
     private var lifecycleTicks = 0
+    private var paused = false
 
     init(settings: PanelSettings) {
         self.settings = settings
@@ -38,12 +41,30 @@ final class ProjectTagController: NSObject {
                                                       settings.$hiddenProjectTagNames)
             .receive(on: RunLoop.main)
             .sink { [weak self] _, _, _ in
+                self?.updateMonitoring()
                 self?.refreshVisibility()
                 self?.updateHover()
             }
+    }
+
+    func setPaused(_ paused: Bool) {
+        self.paused = paused
+        updateMonitoring()
+    }
+
+    private func updateMonitoring() {
+        guard settings.projectTagsEnabled, !paused else {
+            timer?.invalidate()
+            timer = nil
+            scan?.cancel()
+            scan = nil
+            return
+        }
+        guard timer == nil else { return }
+        lifecycleTicks = 0
         timer = Timer.scheduledTimer(timeInterval: 0.15, target: self,
                                      selector: #selector(tick), userInfo: nil, repeats: true)
-        discoverCurrentPairs()
+        scheduleScan(discover: true)
     }
 
     func show(_ launch: ProjectTagLaunch) {
@@ -73,8 +94,8 @@ final class ProjectTagController: NSObject {
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        settingsObserver?.cancel()
+        setPaused(true)
         for session in sessions.values { close(session) }
         sessions.removeAll()
     }
@@ -82,16 +103,35 @@ final class ProjectTagController: NSObject {
     @objc private func tick() {
         updateHover()
         lifecycleTicks += 1
-        if lifecycleTicks.isMultiple(of: 4) { validateSessions() }
         if lifecycleTicks >= 10 {
-            lifecycleTicks = 0
-            discoverCurrentPairs()
+            if scan == nil {
+                lifecycleTicks = 0
+                scheduleScan(discover: true)
+            }
+        } else if lifecycleTicks.isMultiple(of: 4) {
+            scheduleScan(discover: false)
         }
     }
 
-    private func discoverCurrentPairs() {
-        for pair in ProjectTagWindowDiscovery.currentPairs() {
-            upsert(pair, preferNewNames: true)
+    private func scheduleScan(discover: Bool) {
+        guard scan == nil, discover || !sessions.isEmpty else { return }
+        let launches = sessions.values.map(\.launch)
+        scan = Task(priority: .utility) { [weak self, discovery] in
+            let pairs = discover ? await discovery.currentPairs() : []
+            let invalid = launches.isEmpty ? [] : await discovery.invalidPairs(launches)
+            guard let self, !Task.isCancelled else { return }
+            self.scan = nil
+            guard self.settings.projectTagsEnabled else { return }
+            for launch in launches {
+                let key = PairKey(leftWindowID: launch.leftWindowID, rightWindowID: launch.rightWindowID)
+                guard let session = self.sessions[key], session.launch == launch else { continue }
+                session.invalidSamples = invalid.contains(launch) ? session.invalidSamples + 1 : 0
+                if session.invalidSamples >= 3 {
+                    self.close(session)
+                    self.sessions[key] = nil
+                }
+            }
+            for pair in pairs { self.upsert(pair, preferNewNames: true) }
         }
     }
 
@@ -159,38 +199,6 @@ final class ProjectTagController: NSObject {
         guard current != hovered else { return }
         current = hovered
         panel.animator().alphaValue = hovered ? 0.9 : 0.25
-    }
-
-    private func validateSessions() {
-        let entries = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
-        let entriesByID = Dictionary(uniqueKeysWithValues: entries.compactMap { entry -> (CGWindowID, [String: Any])? in
-            guard let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return nil }
-            return (id, entry)
-        })
-        var expired: [PairKey] = []
-        for (key, session) in sessions {
-            let valid = screen(displayID: session.launch.displayID) != nil
-                && pairIsValid(session.launch, entriesByID: entriesByID)
-            session.invalidSamples = valid ? 0 : session.invalidSamples + 1
-            if session.invalidSamples >= 3 { expired.append(key) }
-        }
-        for key in expired {
-            if let session = sessions.removeValue(forKey: key) { close(session) }
-        }
-    }
-
-    private func pairIsValid(_ launch: ProjectTagLaunch,
-                             entriesByID: [CGWindowID: [String: Any]]) -> Bool {
-        guard let left = entriesByID[launch.leftWindowID].flatMap(windowBounds),
-              let right = entriesByID[launch.rightWindowID].flatMap(windowBounds) else { return false }
-        return NativeSplitGeometry.percentage(left: left, right: right,
-                                              display: CGDisplayBounds(launch.displayID)) != nil
-    }
-
-    private func windowBounds(_ entry: [String: Any]) -> CGRect? {
-        guard let dictionary = entry[kCGWindowBounds as String] as? NSDictionary else { return nil }
-        return CGRect(dictionaryRepresentation: dictionary)
     }
 
     private func screen(displayID: CGDirectDisplayID) -> NSScreen? {
