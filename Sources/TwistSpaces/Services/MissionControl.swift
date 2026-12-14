@@ -2,49 +2,14 @@ import AppKit
 import ApplicationServices
 import OSLog
 
-// Match system-provided Space labels in list order, including the unnumbered single desktop.
-struct DesktopLabels {
-    let desktop: String
-    let numbered: String
-    let actions: [String]
-
-    static func load(from dock: Bundle) -> DesktopLabels {
-        DesktopLabels(desktop: dock.localizedString(forKey: "Desktop", value: nil, table: "Localizable"),
-                      numbered: dock.localizedString(forKey: "DesktopNum", value: nil, table: "Localizable"),
-                      actions: ["AXExitToDesktop", "AXSelectDesktop"].map {
-                          dock.localizedString(forKey: $0, value: nil, table: "Accessibility")
-                      })
-    }
-
-    func firstDesktop(in labels: [String]) -> Int? {
-        labels.firstIndex { label in
-            let text = label.filter { !$0.isWhitespace }.lowercased()
-            let digits = text.filter(\.isNumber)
-            var names = [desktop]
-            if !digits.isEmpty, numbered.contains("%@") {
-                names.append(numbered.replacingOccurrences(of: "%@", with: digits))
-            }
-            return names.contains { name in
-                let forms = [name] + actions.filter { $0.contains("%@") }.map {
-                    $0.replacingOccurrences(of: "%@", with: name)
-                }
-                return forms.contains { $0.filter { !$0.isWhitespace }.lowercased() == text }
-            }
-        }
-    }
-}
-
 private struct MissionControl {
     let dock: AXUIElement
     let manager: AXUIElement?
-    let labels: DesktopLabels
 
     init() throws {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first,
-              let url = app.bundleURL, let bundle = Bundle(url: url) else {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else {
             throw NativeSplitError.windowPlacementUnavailable
         }
-        labels = .load(from: bundle)
         dock = AXUIElementCreateApplication(app.processIdentifier)
         manager = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.WindowManager")
             .first.map { AXUIElementCreateApplication($0.processIdentifier) }
@@ -81,7 +46,8 @@ private struct MissionControl {
         return displays
     }
 
-    func firstDesktop(in displays: [AXUIElement], target: NativeDisplayTarget, bounds: CGRect) -> AXUIElement? {
+    func desktopButton(in displays: [AXUIElement], target: NativeDisplayTarget, bounds: CGRect,
+                       layout: ManagedDisplaySpaces) -> AXUIElement? {
         let matches = displays.filter { display in
             if let id = NativeAX.value(display, "AXDisplayID") as? NSNumber {
                 return id.uint32Value == target.displayID
@@ -93,23 +59,19 @@ private struct MissionControl {
               let spaces = child("mc.spaces", of: display),
               let list = child("mc.spaces.list", of: spaces) else { return nil }
         let buttons = NativeAX.children(list)
-        var names: [String] = []
-        for button in buttons {
-            guard NativeAX.string(button, kAXRoleAttribute) == kAXButtonRole else { return nil }
-            // The description distinguishes a fullscreen app even if its name resembles a desktop.
-            let description = NativeAX.string(button, kAXDescriptionAttribute) ?? ""
-            let name = description.isEmpty ? NativeAX.string(button, kAXTitleAttribute) : description
-            guard let name, !name.isEmpty else { return nil }
-            names.append(name)
-        }
-        guard let index = labels.firstDesktop(in: names), NativeAX.supportsPress(buttons[index]) else { return nil }
+        guard let index = layout.buttonIndex(count: buttons.count),
+              NativeAX.string(buttons[index], kAXRoleAttribute) == kAXButtonRole,
+              NativeAX.supportsPress(buttons[index]) else { return nil }
         return buttons[index]
     }
 }
 
 extension NewWindowService {
-    func selectFirstDesktop(on target: NativeDisplayTarget) async throws {
-        enum Phase: String { case opening, display, desktop, press, dismiss }
+    func selectFirstDesktop(on target: NativeDisplayTarget, layout: ManagedDisplaySpaces) async throws {
+        guard layout.requiresSwitch, try ManagedDisplaySpaces.read(on: target) == layout else {
+            throw NativeSplitError.windowPlacementUnavailable
+        }
+        enum Phase: String { case opening, display, desktop, validate, press, dismiss }
         var phase = Phase.opening
         let control = try MissionControl()
         guard try control.displays() == nil else { throw NativeSplitError.windowPlacementUnavailable }
@@ -133,7 +95,7 @@ extension NewWindowService {
                 }
                 guard phase != .dismiss else { continue }
                 phase = .desktop
-                guard let button = control.firstDesktop(in: displays, target: target, bounds: bounds) else {
+                guard let button = control.desktopButton(in: displays, target: target, bounds: bounds, layout: layout) else {
                     candidate = nil
                     continue
                 }
@@ -143,6 +105,11 @@ extension NewWindowService {
                 }
                 guard previous.since.duration(to: .now) >= .milliseconds(300) else { continue }
                 try Task.checkCancellation()
+                // The user or macOS can reorder Spaces while Mission Control is opening.
+                phase = .validate
+                guard try layout.matchesButtonOrder(ManagedDisplaySpaces.read(on: target)) else {
+                    throw NativeSplitError.windowPlacementUnavailable
+                }
                 phase = .press
                 try NativeAX.press(button)
                 phase = .dismiss

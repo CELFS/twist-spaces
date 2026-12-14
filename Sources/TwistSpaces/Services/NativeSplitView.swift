@@ -3,7 +3,7 @@ import ApplicationServices
 import OSLog
 
 // Native fullscreen tiling with target-display placement for exact newly created windows only:
-// no AX size writes and no private Spaces APIs.
+// no AX size writes. Private Space queries are confined to desktop preparation.
 extension NewWindowService {
     private enum SplitStage {
         case prepare, focusLeft, enterTile, selectPartner(Set<CGWindowID>), confirm, adjust(Pair), verifyRatio

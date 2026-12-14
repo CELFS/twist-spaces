@@ -2,40 +2,64 @@ import CoreGraphics
 import Testing
 @testable import TwistSpaces
 
-@Test func splitDesktopWaitsForSpaceChangeAndBothOriginalWindowsToLeave() {
+private func displayEntry(_ identifier: String, current: UInt64, spaces: [(UInt64, Int)]) -> [String: Any] {
+    let list: [[String: Any]] = spaces.map { ["ManagedSpaceID": $0.0, "type": $0.1] }
+    let active = list.first { $0["ManagedSpaceID"] as? UInt64 == current } ?? [:]
+    return ["Display Identifier": identifier, "Current Space": active, "Spaces": list]
+}
+
+@Test func desktopTransitionRequiresStableTargetEvenWithoutSpaceNotifications() throws {
     let start = ContinuousClock.now
-    var transition = DesktopTransition(switchingFrom: 0)
-    func ready(_ ms: Int, _ revision: Int, visible: Bool = false, fullscreen: Bool = false) -> Bool {
-        transition.ready(revision: revision, originalVisible: visible, fullscreen: fullscreen,
-                         now: start + .milliseconds(ms))
+    let entry = displayEntry("A", current: 425, spaces: [(1, 0), (425, 4), (401, 4), (27, 4), (17, 4)])
+    let layout = try #require(ManagedDisplaySpaces(entries: [entry], identifier: "A", isMain: true))
+    #expect(layout.destinationID == 1)
+    #expect(layout.buttonIndex(count: 5) == 0)
+    #expect(layout.buttonIndex(count: 4) == nil)
+    var transition = DesktopTransition(destinationID: layout.destinationID, afterMissionControl: true)
+    func ready(_ ms: Int, _ current: ManagedDisplaySpaces.Space?, revision: Int = 0) -> Bool {
+        transition.ready(current: current, revision: revision, now: start + .milliseconds(ms))
     }
-    #expect(!ready(0, 0))
-    #expect(!ready(300, 0))
-    #expect(!ready(400, 1, visible: true))
-    #expect(!ready(600, 1))
-    #expect(!ready(800, 1, fullscreen: true))
-    #expect(!ready(900, 1))
-    #expect(!ready(1100, 2))
-    #expect(ready(1300, 2))
+    let target = layout.spaces[0]
+    #expect(!ready(0, target))
+    #expect(!ready(200, target))
+    #expect(!ready(240, layout.current))
+    #expect(!ready(300, target))
+    #expect(ready(800, target))
+    #expect(!ready(900, nil))
+    #expect(!ready(1000, target))
+    #expect(!ready(1500, target, revision: 1))
+    #expect(!ready(2000, ManagedDisplaySpaces.Space(["ManagedSpaceID": UInt64(2), "type": 0]), revision: 1))
+    #expect(!ready(2100, target, revision: 1))
+    #expect(ready(2600, target, revision: 1))
 }
 
-@Test func ordinaryDesktopDoesNotRequireSpaceChangeOrAppActivation() {
-    let start = ContinuousClock.now
-    var ordinary = DesktopTransition(switchingFrom: nil)
-    let first = ordinary.ready(revision: 0, originalVisible: false, fullscreen: false, now: start)
-    let stable = ordinary.ready(revision: 0, originalVisible: false, fullscreen: false, now: start + .milliseconds(200))
-    #expect(!first)
-    #expect(stable)
+@Test func desktopSelectionUsesTargetDisplayOrderAndKeepsActiveDesktop() throws {
+    let other = displayEntry("A", current: 1, spaces: [(1, 0)])
+    let list: [(UInt64, Int)] = [(90, 4), (54, 0), (3, 0)]
+    func layout(_ id: UInt64, _ spaces: [(UInt64, Int)]) -> ManagedDisplaySpaces? {
+        let entry = displayEntry("B", current: id, spaces: spaces)
+        return ManagedDisplaySpaces(entries: [other, entry], identifier: "B", isMain: false)
+    }
+    let split = try #require(layout(90, list))
+    #expect(split.destinationID == 54)
+    #expect(split.buttonIndex(count: 3) == 1)
+    let reordered = try #require(layout(90, [(90, 4), (3, 0), (54, 0)]))
+    #expect(!split.matchesButtonOrder(reordered))
+    let ordinary = try #require(layout(3, list))
+    #expect(split.matchesButtonOrder(ordinary))
+    #expect(ordinary.destinationID == 3)
+    #expect(!ordinary.requiresSwitch)
+    #expect(ordinary.buttonIndex(count: 3) == nil)
 }
 
-@Test func firstOrdinaryDesktopFollowsDisplayOrderAndExcludesFullscreenApps() {
-    let labels = DesktopLabels(desktop: "Desktop", numbered: "Desktop %@", actions: ["exit to %@", "select %@"])
-    #expect(labels.firstDesktop(in: ["exit to full screen Desktop 1", "exit to Desktop 4", "Desktop 2"]) == 1)
-    #expect(labels.firstDesktop(in: ["Cursor & Codex", "select Desktop"]) == 1)
-    #expect(labels.firstDesktop(in: ["Desktop Manager", "add desktop", "exit to full screen Cursor"]) == nil)
-    let chinese = DesktopLabels(desktop: "桌面", numbered: "桌面%@", actions: ["退出到“%@”", "选择“%@”"])
-    #expect(chinese.firstDesktop(in: ["退出到全屏幕“桌面1”", "退出到“桌面 3”", "桌面1"]) == 1)
-    #expect(chinese.firstDesktop(in: ["桌面2", "桌面1"]) == 0)
+@Test func desktopSelectionRejectsAmbiguousOrIncompleteSpaceLists() {
+    let entry = displayEntry("A", current: 3, spaces: [(3, 0)])
+    #expect(ManagedDisplaySpaces(entries: [entry, entry], identifier: "A", isMain: true) == nil)
+    #expect(ManagedDisplaySpaces(entries: [entry], identifier: "B", isMain: false) == nil)
+    for list: [(UInt64, Int)] in [[(3, 4)], [(3, 4), (3, 0)], [(3, 4), (8, 99), (2, 0)], [(2, 0)]] {
+        let invalid = displayEntry("A", current: 3, spaces: list)
+        #expect(ManagedDisplaySpaces(entries: [invalid], identifier: "A", isMain: true) == nil)
+    }
 }
 
 @Test @MainActor func supportedWindowCreationRemainsPreferred() async throws {
