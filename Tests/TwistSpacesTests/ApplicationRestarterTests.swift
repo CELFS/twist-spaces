@@ -73,3 +73,56 @@ import Testing
     #expect(helper.terminationStatus == 0)
     #expect(String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) == applicationURL.path)
 }
+
+@Test func updatesMatchPublishedPackagesAndNeverDowngrade() throws {
+    let hash = String(repeating: "a", count: 64)
+    func release(_ version: String, draft: Bool = false, digest: String? = nil) -> String {
+        """
+        {"tag_name":"v\(version)","draft":\(draft),"prerelease":true,"assets":[
+          {"name":"Twist-Spaces-\(version)-macOS-arm64.zip","size":3,"digest":"sha256:\(digest ?? hash)"}
+        ]}
+        """
+    }
+    let data = Data("[\(release("1.9.0")),\(release("2.0.0", draft: true)),\(release("1.10.0"))]".utf8)
+    let available = try GitHubReleases.latest(in: data, installed: "1.9.0", architecture: "arm64")
+    let update = try #require(available)
+    #expect(update.version == "1.10.0")
+    #expect(update.preview)
+    #expect(update.downloadURL.absoluteString == "https://github.com/CELFS/twist-spaces/releases/download/v1.10.0/Twist-Spaces-1.10.0-macOS-arm64.zip")
+    #expect(try GitHubReleases.latest(in: data, installed: "1.10.0", architecture: "arm64") == nil)
+    #expect(try GitHubReleases.latest(in: data, installed: "1.11.0", architecture: "arm64") == nil)
+    #expect(throws: UpdateError.unsupported) {
+        try GitHubReleases.latest(in: data, installed: "1.9.0", architecture: "x86_64")
+    }
+    #expect(throws: UpdateError.invalidPackage) {
+        try GitHubReleases.latest(in: Data("[\(release("1.10.0", digest: "bad"))]".utf8),
+                                  installed: "1.9.0", architecture: "arm64")
+    }
+}
+
+@Test func updateRestoresOriginalBundleOnLaunchFailure() async throws {
+    let manager = FileManager.default
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent(".build/update-\(ProcessInfo.processInfo.globallyUniqueString)")
+    let original = root.appendingPathComponent("Twist Spaces.app")
+    let staged = root.appendingPathComponent("Staged.app")
+    try manager.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: root) }
+    for bundle in [original, staged] { try manager.createDirectory(at: bundle, withIntermediateDirectories: false) }
+    let marker = original.appendingPathComponent("version")
+    try Data("old".utf8).write(to: marker)
+    try Data("new".utf8).write(to: staged.appendingPathComponent("version"))
+    let release = AppRelease(version: "1.10.0", preview: true, archiveName: "update.zip", size: 3,
+                             sha256: String(repeating: "a", count: 64))
+    #expect(throws: UpdateError.invalidPackage) { try release.verify(marker) }
+    await #expect(throws: UpdateError.relaunchFailed) {
+        try await UpdateInstaller.replace(original, with: staged) { url in
+            #expect(url == original)
+            #expect(try Data(contentsOf: marker) == Data("new".utf8))
+            throw CocoaError(.executableNotLoadable)
+        }
+    }
+    #expect(try Data(contentsOf: marker) == Data("old".utf8))
+    try await UpdateInstaller.replace(original, with: staged) { _ in }
+    #expect(try Data(contentsOf: marker) == Data("new".utf8))
+}

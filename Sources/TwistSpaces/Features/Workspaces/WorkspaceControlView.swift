@@ -80,7 +80,7 @@ struct WorkspaceControlView: View {
                 }
             }
         case .about:
-            AboutView()
+            AboutView(model: model)
         }
     }
 }

@@ -26,7 +26,7 @@ final class ApplicationRestarter: NSObject, ObservableObject {
     }
 
     @objc func restart(_ sender: Any?) {
-        guard !isRestarting else { return }
+        guard !isRestarting, !ApplicationUpdater.shared.isReplacing else { return }
         isRestarting = true
         do {
             try scheduleRelaunch()

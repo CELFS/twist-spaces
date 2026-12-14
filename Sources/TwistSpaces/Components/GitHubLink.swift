@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct GitHubLink: View {
-    static let repositoryURL = URL(string: "https://github.com/CELFS/twist-spaces")!
+    static let repositoryURL = GitHubReleases.repository
     static let repositoryAddress = "github.com/CELFS/twist-spaces"
     var showsAddress = false
     @ObservedObject private var language = LanguageSettings.shared

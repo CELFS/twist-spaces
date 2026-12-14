@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct AboutView: View {
+    let model: WorkspaceViewModel
+
     private var version: String {
         // The build script writes version.json into the packaged app's Info.plist.
         guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
@@ -20,6 +22,7 @@ struct AboutView: View {
                 Text(verbatim: version)
             }
             .foregroundStyle(.secondary)
+            ApplicationUpdateView(installed: version, model: model)
             GitHubLink(showsAddress: true)
             Text(L10n.text("about.copyright"))
                 .font(.caption)

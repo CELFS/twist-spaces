@@ -132,7 +132,7 @@ final class WorkspaceViewModel: ObservableObject {
 
     func openApplications(for ids: Set<Int>, action: WorkspaceOpenAction = .activate,
                           target: NativeDisplayTarget? = nil) async {
-        guard !isBusy else { return }
+        guard !isBusy, !ApplicationUpdater.shared.isReplacing else { return }
         isBusy = true
         defer {
             launchProgress = nil
@@ -190,7 +190,8 @@ final class WorkspaceViewModel: ObservableObject {
     }
 
     func openQuickLaunchApplication(_ application: SavedApplication) async {
-        guard !isBusy, quickLaunchApplications.contains(where: { $0.id == application.id }) else { return }
+        guard !isBusy, !ApplicationUpdater.shared.isReplacing,
+              quickLaunchApplications.contains(where: { $0.id == application.id }) else { return }
         isBusy = true
         openingQuickLaunchID = application.id
         quickLaunchOutcome = nil
