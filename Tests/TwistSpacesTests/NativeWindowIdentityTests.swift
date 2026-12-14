@@ -22,6 +22,13 @@ import Testing
     #expect(throws: NativeSplitError.ambiguousWindow) {
         try NativeWindowIdentity.resolve(number: nil, in: entries, pid: 42, frame: frame, excluding: [10])
     }
+    let firstDesktop = [entry(10)]
+    let secondDesktop = [entry(11)]
+    for snapshot in [firstDesktop, secondDesktop] {
+        #expect(![10, 11].allSatisfy { NativeWindowIdentity.isVisible($0, pid: 42, in: snapshot) })
+    }
+    #expect(!NativeWindowIdentity.isVisible(13, pid: 42, in: entries))
+    #expect([10, 11].allSatisfy { NativeWindowIdentity.isVisible($0, pid: 42, in: entries) })
     // While WindowServer has not published the new window, do not substitute the old one.
     #expect(NativeWindowIdentity.matchingIDs(in: [entry(10)], pid: 42, frame: frame, excluding: [10]).isEmpty)
     // Two new same-sized candidates remain ambiguous; no first/last/title-based choice.

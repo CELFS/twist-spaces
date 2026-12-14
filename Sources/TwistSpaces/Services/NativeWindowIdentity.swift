@@ -2,6 +2,13 @@ import CoreGraphics
 import Foundation
 
 enum NativeWindowIdentity {
+    static func isVisible(_ id: CGWindowID, pid: pid_t, in onScreenEntries: [[String: Any]]) -> Bool {
+        onScreenEntries.contains {
+            ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id
+                && ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+        }
+    }
+
     static func resolve(number: CGWindowID?, in entries: [[String: Any]], pid: pid_t, frame: CGRect?,
                         excluding: Set<CGWindowID> = []) throws -> CGWindowID {
         // A missing ID is stale, not permission to select a different same-sized window.

@@ -1,5 +1,9 @@
 // Keep process validity, foreground activation, and verified window creation separate.
 enum NewWindowExecution {
+    static func shouldActivate(hasVisibleWindow: Bool, focusedFullscreen: Bool?) -> Bool {
+        hasVisibleWindow && focusedFullscreen != true
+    }
+
     static func prepare(
         isolation: isolated (any Actor)? = #isolation,
         isCurrent: () async -> Bool,

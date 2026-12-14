@@ -8,8 +8,11 @@ enum NativeWorkspaceOpening {
                      progress: WorkspaceLaunchProgressHandler?,
                      projectTag: ProjectTagLaunchHandler?) async throws -> WorkspaceLaunchResult {
         guard AccessibilityPermission.isTrusted else { throw NewWindowError.permissionRequired }
+        var desktop: NativeDesktopSession?
+        defer { desktop?.close() }
         if action == .newWindows {
             let target = try validateNewWindowTarget(target)
+            desktop = try NativeDesktopSession(target: target)
             progress?(WorkspaceLaunchProgress(workspaceName: workspace.name, target: target, phase: .openingWindows))
         }
         let service = NewWindowService.shared
@@ -23,10 +26,13 @@ enum NativeWorkspaceOpening {
             phaseProgress = nil
         }
         var tokens: [NativeWindowToken] = []
-        var phase = "acquire"
+        var phase = "prepare desktop"
         let started = ContinuousClock.now
         do {
+            try await desktop?.prepare()
             for application in workspace.applications {
+                try Task.checkCancellation()
+                if !tokens.isEmpty { try await desktop?.ensureActive() }
                 phase = "acquire"
                 guard let url = urls[application.id] else { throw NativeSplitError.windowMissing }
                 let running = NewWindowOperation().running(url)
@@ -36,7 +42,7 @@ enum NativeWorkspaceOpening {
                 do {
                     let token = try await WorkspaceWindowAcquisition.acquire(action: action, isRunning: running != nil, create: {
                         guard let running else { throw NativeSplitError.windowMissing }
-                        return try await service.createWindowToken(in: running)
+                        return try await service.createWindowToken(in: running, desktop: desktop)
                     }, openAndMatch: {
                         phase = "launch"
                         try await WorkspaceLauncher.openApplication(url)
@@ -47,10 +53,17 @@ enum NativeWorkspaceOpening {
                         return try await service.captureFocusedWindow(in: current, requireSingle: false)
                     })
                     tokens.append(token)
+                    if let desktop {
+                        phase = "prepare created window"
+                        try await service.prepareCreatedWindow(token, desktop: desktop)
+                    }
                 } catch {
                     throw WindowApplicationError(applicationName: application.name, reason: error.localizedDescription)
                 }
             }
+            try await desktop?.ensureActive()
+            desktop?.close()
+            desktop = nil
             phase = "validate pair"
             guard tokens.count == 2 else { throw NativeSplitError.windowMissing }
             if let target, action == .newWindows {

@@ -31,3 +31,18 @@ import Testing
     }
     #expect(presses == 0)
 }
+
+@Test func newWindowKeepsPreparedDesktopWhenAnAppHasOnlyOffscreenOrFullscreenWindows() {
+    #expect(!NewWindowExecution.shouldActivate(hasVisibleWindow: false, focusedFullscreen: true))
+    #expect(!NewWindowExecution.shouldActivate(hasVisibleWindow: false, focusedFullscreen: nil))
+    #expect(!NewWindowExecution.shouldActivate(hasVisibleWindow: true, focusedFullscreen: true))
+    #expect(NewWindowExecution.shouldActivate(hasVisibleWindow: true, focusedFullscreen: false))
+}
+
+@Test func windowObservationHonorsCancellationWhileWaitingForEvents() async {
+    let task = Task {
+        try await WindowObservation(timeout: .seconds(5)).wait(forEvents: true)
+    }
+    task.cancel()
+    await #expect(throws: CancellationError.self) { try await task.value }
+}

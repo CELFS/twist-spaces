@@ -52,6 +52,8 @@ extension NewWindowService {
             return bounds
         }
         let windows = [first, second]
+        let events = WindowEventSource(pids: [first.application.pid, second.application.pid])
+        defer { events.stop() }
         var stage = SplitStage.prepare
         var didStartTiling = false
         var pairConfirmed = false
@@ -86,11 +88,7 @@ extension NewWindowService {
                     try await focus(first)
                     stage = .enterTile
                 case .enterTile:
-                    guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                                   kCGNullWindowID) as? [[String: Any]] else {
-                        throw NativeSplitError.selectionUnavailable
-                    }
-                    let visible = Set(entries.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
+                    let visible = try await visibleBeforeTiling(windows, display: targetBounds)
                     try await enterLeftTile(first)
                     didStartTiling = true
                     stage = .selectPartner(visible)
@@ -126,20 +124,17 @@ extension NewWindowService {
     private func waitForPair(_ left: CapturedWindow, _ right: CapturedWindow, target: NativeDisplayTarget?,
                              requested: Int? = nil) async throws -> Pair {
         let observation = WindowObservation(timeout: requested == nil ? .seconds(5) : .seconds(2))
-        var previous: Pair?
+        var samples = StableWindowFrames()
         var stable: Pair?
         repeat {
             try Task.checkCancellation()
             if let target, target.activeBounds() == nil { throw NativeSplitError.targetDisplayUnavailable }
             guard let pair = confirmedPair(left, right), target == nil || pair.displayID == target?.displayID else {
-                previous = nil
+                samples = StableWindowFrames()
                 stable = nil
                 continue
             }
-            defer { previous = pair }
-            guard let previous, pair.displayID == previous.displayID,
-                  NativeSplitGeometry.approximatelyEqual(pair.left, previous.left),
-                  NativeSplitGeometry.approximatelyEqual(pair.right, previous.right) else {
+            guard samples.observe([pair.display, pair.left, pair.right], for: .milliseconds(100)) else {
                 stable = nil
                 continue
             }
@@ -149,7 +144,7 @@ extension NewWindowService {
             Logger(subsystem: "local.twist-spaces", category: "NativeSplit").notice("Pair confirmed left=\(left.windowID) right=\(right.windowID) display=\(pair.displayID) actual=\(pair.percentage)")
             #endif
             return pair
-        } while try await observation.wait()
+        } while try await observation.wait(forEvents: true)
         if let requested, let stable { throw NativeSplitRatioError(requested: requested, actual: stable.percentage) }
         throw NativeSplitError.pairUnconfirmed
     }
@@ -184,25 +179,30 @@ extension NewWindowService {
         }
     }
 
+    func prepareCreatedWindow(_ token: NativeWindowToken, desktop: NativeDesktopSession) async throws {
+        guard let window = capturedWindows[token], window.origin == .created else { return }
+        let events = WindowEventSource(pids: [window.application.pid])
+        defer { events.stop() }
+        let current = try await validatedWindow(token)
+        try await waitForStableWindow(current, requireWindowed: true, desktop: desktop)
+    }
+
+    private func normalizeCreatedWindow(_ window: CapturedWindow) async throws {
+        guard window.origin == .created, try await fullscreenState(window) else { return }
+        // A window created from an existing fullscreen Space can become fullscreen itself.
+        // It may already be hidden after the next app opens, so normalize fullscreen before
+        // the visibility-based stability check below.
+        guard await isCurrent(window.application),
+              windowServerIDs(for: window.application.pid)?.contains(window.windowID) == true else {
+            throw NativeSplitError.windowMissing
+        }
+        try setAttribute("AXFullScreen", value: kCFBooleanFalse, on: window.element)
+        try await waitUntilWindowed(window)
+    }
+
     private func prepareForSplit(_ windows: [CapturedWindow], display: CGRect,
                                  minimumWindowAge: TimeInterval,
                                  progress: WorkspaceLaunchPhaseHandler?) async throws {
-        var createdFullscreen: [CapturedWindow] = []
-        for window in windows where window.origin == .created {
-            if try await fullscreenState(window) { createdFullscreen.append(window) }
-        }
-        if !createdFullscreen.isEmpty {
-            // A window created from an existing fullscreen Space can become fullscreen itself.
-            // It may already be hidden after the next app opens, so normalize fullscreen before
-            // the visibility-based stability check below.
-            await progress?(.arrangingWindows)
-            for window in createdFullscreen {
-                try setAttribute("AXFullScreen", value: kCFBooleanFalse, on: window.element)
-            }
-            for window in createdFullscreen {
-                try await waitUntilWindowed(window)
-            }
-        }
         // A new AX window can exist before an Electron or AppKit content tree is ready. Do not
         // take focus or enter fullscreen until its exact WindowServer identity has stayed stable.
         for window in windows where window.origin == .created {
@@ -217,9 +217,30 @@ extension NewWindowService {
                 var point = NativeSplitGeometry.placementOrigin(frame, display: display, cascade: index)
                 guard let value = AXValueCreate(.cgPoint, &point) else { throw NativeSplitError.windowPlacementUnavailable }
                 try setAttribute(kAXPositionAttribute, value: value, on: window.element)
+                try await waitForStableWindow(window, display: display, requireWindowed: true)
+            } else if window.origin != .created {
+                try await waitForStableWindow(window, display: display, requireWindowed: true)
             }
-            try await waitForStableWindow(window, display: display, requireWindowed: true)
         }
+    }
+
+    private func visibleBeforeTiling(_ windows: [CapturedWindow], display: CGRect?) async throws -> Set<CGWindowID> {
+        // Recheck both identities in one snapshot after focus changes. Separate successful reads
+        // on different desktops do not prove the two windows are available together.
+        let observation = WindowObservation(timeout: .seconds(2))
+        repeat {
+            let entries = windowEntries(onScreen: true)
+            guard !entries.isEmpty else { continue }
+            if let display {
+                guard windows.allSatisfy({ window in
+                    guard NativeAX.fullscreen(window.element) == false, let frame = NativeAX.frame(window.element),
+                          NativeSplitGeometry.isOnDisplay(frame, display: display) else { return false }
+                    return NativeWindowIdentity.isVisible(window.windowID, pid: window.application.pid, in: entries)
+                }) else { continue }
+            }
+            return Set(entries.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
+        } while try await observation.wait(forEvents: true)
+        throw NativeSplitError.windowPlacementUnavailable
     }
 
     private func waitUntilWindowed(_ window: CapturedWindow) async throws {
@@ -227,7 +248,7 @@ extension NewWindowService {
         repeat {
             guard await isCurrent(window.application) else { throw NativeSplitError.windowMissing }
             if NativeAX.fullscreen(window.element) == false { return }
-        } while try await observation.wait()
+        } while try await observation.wait(forEvents: true)
         throw NativeSplitError.windowNotReady
     }
 
@@ -242,45 +263,72 @@ extension NewWindowService {
     }
 
     private func waitForStableWindow(_ window: CapturedWindow, display: CGRect? = nil,
-                                     requireWindowed: Bool = false, minimumAge: TimeInterval = 0) async throws {
+                                     requireWindowed: Bool = false, minimumAge: TimeInterval = 0,
+                                     desktop: NativeDesktopSession? = nil) async throws {
         let id = window.windowID
         let app = AXUIElementCreateApplication(window.application.pid)
         _ = AXUIElementSetMessagingTimeout(app, 0.5)
-        var previous: CGRect?
-        var stableSamples = 0
-        let observation = WindowObservation(timeout: .seconds(9), interval: .milliseconds(150))
-        while try await observation.wait() {
+        var samples = StableWindowFrames()
+        var requestedFocus = false
+        var normalized = false
+        try await desktop?.ensureActive()
+        let observation = WindowObservation(timeout: .seconds(9), interval: .milliseconds(200))
+        repeat {
+            try Task.checkCancellation()
             guard await isCurrent(window.application) else { throw NativeSplitError.windowMissing }
-            let visible = windowEntries(onScreen: true).contains {
-                ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id
-                    && ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == window.application.pid
-            }
-            guard visible, let frame = NativeAX.frame(window.element), frame.width > 0, frame.height > 0,
-                  !NativeAX.bool(app, kAXElementBusyAttribute),
-                  !requireWindowed || NativeAX.fullscreen(window.element) == false,
-                  display.map({ NativeSplitGeometry.isOnDisplay(frame, display: $0) }) ?? true else {
-                previous = nil
-                stableSamples = 0
+            let visible = NativeWindowIdentity.isVisible(id, pid: window.application.pid, in: windowEntries(onScreen: true))
+            let fullscreen = requireWindowed ? NativeAX.fullscreen(window.element) : false
+            if fullscreen == true, !normalized, window.origin == .created {
+                try await normalizeCreatedWindow(window)
+                normalized = true
+                samples = StableWindowFrames()
+                try await desktop?.ensureActive()
                 continue
             }
-            if let previous, NativeSplitGeometry.approximatelyEqual(previous, frame) { stableSamples += 1 }
-            else { stableSamples = 1 }
-            previous = frame
-            if stableSamples >= 3, window.capturedAt.duration(to: .now) >= .seconds(minimumAge) { return }
-        }
+            guard let frame = NativeAX.frame(window.element), frame.width > 0, frame.height > 0,
+                  fullscreen == false, !NativeAX.bool(app, kAXElementBusyAttribute),
+                  display.map({ NativeSplitGeometry.isOnDisplay(frame, display: $0) }) ?? true else {
+                samples = StableWindowFrames()
+                continue
+            }
+            guard samples.observe([frame], for: .milliseconds(300)),
+                  window.capturedAt.duration(to: .now) >= .seconds(minimumAge) else { continue }
+            switch WindowStabilityPolicy.visibilityAction(visible: visible, origin: window.origin,
+                                                          requireWindowed: requireWindowed, requestedFocus: requestedFocus) {
+            case .ready:
+                if let desktop, !(await desktop.isActive) {
+                    try await desktop.ensureActive()
+                    samples = StableWindowFrames()
+                    continue
+                }
+                return
+            case .observe:
+                continue
+            case .focus:
+                guard windowServerIDs(for: window.application.pid)?.contains(id) == true else {
+                    throw NativeSplitError.windowMissing
+                }
+                requestedFocus = true
+                samples = StableWindowFrames()
+                try await focus(window)
+            }
+        } while try await observation.wait(forEvents: true)
+        Logger(subsystem: "local.twist-spaces", category: "NativeSplit").error("Window not ready id=\(id) requestedFocus=\(requestedFocus)")
         throw NativeSplitError.windowNotReady
     }
 
     private func focus(_ window: CapturedWindow) async throws {
         let pid = window.application.pid
-        _ = await MainActor.run { NSRunningApplication(processIdentifier: pid)?.activate(options: []) }
+        guard await isCurrent(window.application),
+              windowServerIDs(for: pid)?.contains(window.windowID) == true else { throw NativeSplitError.windowMissing }
         let app = AXUIElementCreateApplication(window.application.pid)
         _ = AXUIElementSetMessagingTimeout(app, 0.5)
-        _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(window.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         _ = AXUIElementSetAttributeValue(window.element, kAXMainAttribute as CFString, kCFBooleanTrue)
         _ = AXUIElementSetAttributeValue(window.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         _ = AXUIElementPerformAction(window.element, kAXRaiseAction as CFString)
+        _ = await MainActor.run { NSRunningApplication(processIdentifier: pid)?.activate(options: []) }
+        _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         let observation = WindowObservation(timeout: .seconds(2))
         var attempt = 0
         repeat {
@@ -291,7 +339,7 @@ extension NewWindowService {
             // An app can remember a focused window while another app still owns the menu bar.
             if NativeAX.bool(app, kAXFrontmostAttribute),
                let focused = NativeAX.element(app, kAXFocusedWindowAttribute), CFEqual(focused, window.element) { return }
-        } while try await observation.wait()
+        } while try await observation.wait(forEvents: true)
         throw NativeSplitError.focusFailed
     }
 
@@ -376,10 +424,13 @@ extension NewWindowService {
         guard let dockPID = await MainActor.run(body: {
             NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
         }) else { throw NativeSplitError.selectionUnavailable }
+        var samples = StableWindowFrames()
+        #if DEBUG
         var stableBounds: CGRect?
+        #endif
         let observation = WindowObservation(timeout: .seconds(5), interval: .milliseconds(125))
         var attempt = 0
-        while try await observation.wait() {
+        while try await observation.wait(forEvents: true) {
             attempt += 1
             if let target, target.activeBounds() == nil { throw NativeSplitError.targetDisplayUnavailable }
             guard await isCurrent(window.application), await isCurrent(left.application) else { throw NativeSplitError.windowMissing }
@@ -411,10 +462,16 @@ extension NewWindowService {
                       // Require a newly visible display-sized Dock backdrop, not any fixed layer.
                       return NativeSplitGeometry.isPickerBackdrop(frame, display: display)
                   }) else {
+                samples = StableWindowFrames()
+                #if DEBUG
                 stableBounds = nil
+                #endif
                 continue
             }
-            guard stableBounds.map({ NativeSplitGeometry.approximatelyEqual($0, preview) }) == true else { stableBounds = preview; continue }
+            #if DEBUG
+            stableBounds = preview
+            #endif
+            guard samples.observe([leftBounds, preview], for: .milliseconds(125)) else { continue }
             // Only click once the exact target thumbnail has stopped animating in the native picker.
             try Task.checkCancellation()
             try NativeAX.clickPreview(at: point)
@@ -488,7 +545,7 @@ extension NewWindowService {
     }
     #endif
 
-    private func bounds(of entry: [String: Any]) -> CGRect? {
+    func bounds(of entry: [String: Any]) -> CGRect? {
         guard let value = entry[kCGWindowBounds as String] as? NSDictionary else { return nil }
         return CGRect(dictionaryRepresentation: value)
     }
@@ -523,7 +580,7 @@ extension NewWindowService {
                                                 excluding: excluding)
     }
 
-    private func windowEntries(onScreen: Bool) -> [[String: Any]] {
+    func windowEntries(onScreen: Bool) -> [[String: Any]] {
         // Window metadata only; no screen capture and no recording permission request.
         CGWindowListCopyWindowInfo(onScreen ? [.optionOnScreenOnly, .excludeDesktopElements] : [.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     }
@@ -545,11 +602,8 @@ extension NewWindowService {
         guard NativeAX.bool(left.element, "AXFullScreen"), NativeAX.bool(right.element, "AXFullScreen"),
               let first = NativeAX.frame(left.element), let second = NativeAX.frame(right.element) else { return nil }
         let visible = windowEntries(onScreen: true)
-        guard [left, right].allSatisfy({ window in
-            visible.contains {
-                ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == window.windowID
-                    && ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == window.application.pid
-            }
+        guard [left, right].allSatisfy({
+            NativeWindowIdentity.isVisible($0.windowID, pid: $0.application.pid, in: visible)
         }) else { return nil }
         var displays = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0

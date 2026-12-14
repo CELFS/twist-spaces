@@ -43,7 +43,8 @@ actor NewWindowService {
         release([token])
     }
 
-    func createWindowToken(in application: ApplicationSnapshot) async throws -> NativeWindowToken {
+    func createWindowToken(in application: ApplicationSnapshot,
+                           desktop: NativeDesktopSession? = nil) async throws -> NativeWindowToken {
         var phase = "permission"
         defer {
             #if DEBUG
@@ -52,54 +53,91 @@ actor NewWindowService {
         }
         guard AccessibilityPermission.isTrusted else { throw NewWindowError.permissionRequired }
         let app = try await prepareApplication(application)
-        phase = "menu"
-        let command = try await newWindowItem(in: app)
-        phase = "activate"
+        let events = WindowEventSource(pids: [application.pid])
+        defer { events.stop() }
+        phase = "prepare command"
+        let activate = try await shouldActivate(application, app: app, desktop: desktop)
         try await NewWindowExecution.prepare(isCurrent: {
             await self.isCurrent(application)
         }, activate: {
-            await MainActor.run { NSRunningApplication(processIdentifier: application.pid)?.activate(options: []) ?? false }
+            guard activate else { return false }
+            return await MainActor.run {
+                NSRunningApplication(processIdentifier: application.pid)?.activate(options: []) ?? false
+            }
         })
+        if activate, desktop != nil {
+            let observation = WindowObservation(timeout: .seconds(2), interval: .milliseconds(200))
+            while !NativeAX.bool(app, kAXFrontmostAttribute) {
+                guard try await observation.wait(forEvents: true) else { throw NativeSplitError.focusFailed }
+            }
+        }
+        try await desktop?.ensureActive()
+        // Activation can rebuild an Electron menu. Resolve the command after the desktop settles.
+        phase = "menu"
+        let command = try await newWindowItem(in: app)
         // Snapshot before our single command: old windows may have identical frames, even off screen.
-        let before = try await initialWindows(of: app)
+        var before = try await initialWindows(of: app)
+        if let focused = NativeAX.element(app, kAXFocusedWindowAttribute),
+           !before.contains(where: { CFEqual($0, focused) }) { before.append(focused) }
         guard await isCurrent(application) else { throw NewWindowError.unavailable }
+        if let desktop, !(await desktop.isActive) { throw NativeSplitError.windowPlacementUnavailable }
         guard let beforeWindowIDs = windowServerIDs(for: application.pid) else { throw NewWindowError.readFailed }
         try Task.checkCancellation()
         let result = AXUIElementPerformAction(command, kAXPressAction as CFString)
         phase = "command result=\(result.rawValue)"
         // CannotComplete can mean the target handled the action but did not reply in time. Never retry it.
         guard result == .success || result == .cannotComplete else { throw NewWindowError.unconfirmed }
-        let observation = WindowObservation(timeout: .seconds(5), interval: .milliseconds(150))
-        while try await observation.wait() {
+        let observation = WindowObservation(timeout: .seconds(5), interval: .milliseconds(250))
+        repeat {
             guard await isCurrent(application) else { throw NewWindowError.unavailable }
-            if let current = try? windows(of: app) {
-                let created = current.filter { candidate in !before.contains(where: { CFEqual($0, candidate) }) }
-                phase = "observe beforeAX=\(before.count) currentAX=\(current.count) newAX=\(created.count) priorCG=\(beforeWindowIDs.count)"
-                guard created.count <= 1 else { throw NativeSplitError.ambiguousWindow }
-                if let window = created.first {
-                    // AX and WindowServer publish a new window asynchronously. Preserve the creation
-                    // snapshot even if its geometry is not ready yet; never issue another command.
-                    guard let id = try? windowID(window, pid: application.pid, excluding: beforeWindowIDs) else { continue }
-                    phase = "created id=\(id)"
-                    return capture(window, application: application, windowID: id)
-                }
-                // Some apps expose their focused document before listing it in AXWindows.
-                // Accept it only when it maps to one window created by this exact request.
-                if let focused = NativeAX.element(app, kAXFocusedWindowAttribute) {
-                    phase += " focusedRole=\(NativeAX.string(focused, kAXRoleAttribute) ?? "nil") focusedSubrole=\(NativeAX.string(focused, kAXSubroleAttribute) ?? "nil")"
-                    if !before.contains(where: { CFEqual($0, focused) }),
-                       NewWindowCommand.isStandardWindow(role: NativeAX.string(focused, kAXRoleAttribute),
-                                                         subrole: NativeAX.string(focused, kAXSubroleAttribute)),
-                       let id = try? windowID(focused, pid: application.pid, excluding: beforeWindowIDs) {
-                        phase = "created focused id=\(id)"
-                        return capture(focused, application: application, windowID: id)
-                    }
-                }
-            } else {
-                phase = "observe AXWindows read failed"
+            let listed = (try? windows(of: app)) ?? []
+            var candidates = listed.filter { candidate in !before.contains(where: { CFEqual($0, candidate) }) }
+            // Some apps expose their focused document before listing it in AXWindows.
+            // Accept it only when it maps to one window created by this exact request.
+            if let focused = NativeAX.element(app, kAXFocusedWindowAttribute),
+               !before.contains(where: { CFEqual($0, focused) }),
+               !candidates.contains(where: { CFEqual($0, focused) }),
+               NewWindowCommand.isStandardWindow(role: NativeAX.string(focused, kAXRoleAttribute),
+                                                  subrole: NativeAX.string(focused, kAXSubroleAttribute)) {
+                candidates.append(focused)
             }
-        }
+            // AX and WindowServer publish a new window asynchronously. Preserve the creation
+            // snapshot even if its geometry is not ready yet; never issue another command.
+            let entries = windowEntries(onScreen: false).filter {
+                ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == application.pid
+            }
+            let newIDs = Set(entries.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
+                .subtracting(beforeWindowIDs)
+            phase = "observe result=\(result.rawValue) foreground=\(activate) beforeAX=\(before.count) listed=\(listed.count) newAX=\(candidates.count) newCG=\(newIDs.count)"
+            guard candidates.count <= 1 else { throw NativeSplitError.ambiguousWindow }
+            guard let window = candidates.first, !newIDs.isEmpty else { continue }
+            _ = AXUIElementSetMessagingTimeout(window, 0.5)
+            let number = NativeAX.value(window, "AXWindowNumber") as? NSNumber
+            guard let id = try? NativeWindowIdentity.resolve(number: number?.uint32Value, in: entries,
+                                                             pid: application.pid, frame: number == nil ? NativeAX.frame(window) : nil,
+                                                             excluding: beforeWindowIDs) else { continue }
+            phase = "created id=\(id) foreground=\(activate)"
+            return capture(window, application: application, windowID: id)
+        } while try await observation.wait(forEvents: true)
         throw NewWindowError.unconfirmed
+    }
+
+    private func shouldActivate(_ application: ApplicationSnapshot, app: AXUIElement,
+                                desktop: NativeDesktopSession?) async throws -> Bool {
+        guard let desktop else { return true }
+        try await desktop.ensureActive()
+        let focused = NativeAX.element(app, kAXFocusedWindowAttribute)
+        guard let display = desktop.target.activeBounds() else { throw NativeSplitError.targetDisplayUnavailable }
+        let hasVisibleWindow = windowEntries(onScreen: true).contains { entry in
+            guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == application.pid,
+                  (entry[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let frame = bounds(of: entry) else { return false }
+            return NativeSplitGeometry.isOnDisplay(frame, display: display)
+        }
+        // Activating an app focused in another Space can take us straight back into its old split.
+        // In that case invoke its validated AX menu directly from the prepared desktop.
+        return NewWindowExecution.shouldActivate(hasVisibleWindow: hasVisibleWindow,
+                                                 focusedFullscreen: focused.flatMap(NativeAX.fullscreen))
     }
 
     func isCurrent(_ application: ApplicationSnapshot) async -> Bool {
@@ -128,8 +166,10 @@ actor NewWindowService {
             #endif
         }
         guard AccessibilityPermission.isTrusted else { throw NewWindowError.permissionRequired }
+        let events = WindowEventSource(pids: [application.pid])
+        defer { events.stop() }
         let app = try await prepareApplication(application)
-        let observation = WindowObservation(timeout: .seconds(4))
+        let observation = WindowObservation(timeout: .seconds(4), interval: .milliseconds(200))
         var attempt = 0
         var lastError: any Error = NativeSplitError.windowMissing
         var previous: AXUIElement?
@@ -171,7 +211,7 @@ actor NewWindowService {
                 let id = try windowID(selected, pid: application.pid)
                 return capture(selected, application: application, windowID: id, origin: .matched)
             } catch { lastError = error }
-        } while try await observation.wait()
+        } while try await observation.wait(forEvents: true)
         throw lastError
     }
 

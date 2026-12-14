@@ -173,3 +173,32 @@ import Testing
     #expect(progressUpdates.map(\.phase) == [.waitingForApplications, .waitingForApplications])
     #expect(fallbackCalls == 0)
 }
+
+@Test func hiddenCreatedWindowGetsOneFocusRequestBeforeWaitingForVisibility() {
+    for origin in [NativeWindowOrigin.matched, .created] {
+        #expect(WindowStabilityPolicy.visibilityAction(visible: false, origin: origin, requireWindowed: true,
+                                                      requestedFocus: false) == (origin == .created ? .focus : .observe))
+        #expect(WindowStabilityPolicy.visibilityAction(visible: false, origin: origin, requireWindowed: true,
+                                                      requestedFocus: true) == .observe)
+        #expect(WindowStabilityPolicy.visibilityAction(visible: true, origin: origin, requireWindowed: true,
+                                                      requestedFocus: true) == .ready)
+        #expect(WindowStabilityPolicy.visibilityAction(visible: false, origin: origin, requireWindowed: false,
+                                                      requestedFocus: false) == .observe)
+    }
+}
+
+@Test func splitRequiresBothFramesToStayStableAcrossEvents() {
+    let left = CGRect(x: 0, y: 0, width: 718, height: 900)
+    let right = CGRect(x: 730, y: 0, width: 710, height: 900)
+    let start = ContinuousClock.now
+    var frames = StableWindowFrames()
+    func stable(_ sample: [CGRect], at milliseconds: Int) -> Bool {
+        frames.observe(sample, for: .milliseconds(100), now: start + .milliseconds(milliseconds))
+    }
+    for offset in [0, 1, 2, 90] { #expect(!stable([left, right], at: offset)) }
+    let moved = right.offsetBy(dx: 25, dy: 0)
+    #expect(!stable([left, moved], at: 100))
+    #expect(stable([left, moved], at: 200))
+    #expect(!stable([], at: 210))
+    #expect(!stable([left, moved], at: 400))
+}

@@ -29,6 +29,7 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
     private let panelFactory: @MainActor () -> NSPanel
     private var settingsObserver: AnyCancellable?
     private var pinObserver: AnyCancellable?
+    private var launchObserver: AnyCancellable?
     private var secondaryPanels: [CGDirectDisplayID: NSPanel] = [:]
     private var primaryDisplayID: CGDirectDisplayID?
     private enum Presentation: Equatable { case hidden, desktop, overlay(NSWindow) }
@@ -49,7 +50,19 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
         super.init(window: panel)
         installContent(on: panel)
 
+        launchObserver = model.$launchProgress.sink { [weak self] progress in
+            guard progress?.phase == .openingWindows, let self, let overlay = self.overlayWindow else { return }
+            if self.settings.isPinned {
+                self.presentation = .desktop
+                overlay.resignKey()
+                self.configureDesktop(overlay, on: self.display(for: overlay))
+            } else {
+                self.collapse()
+            }
+        }
+
         triggers.show = { [weak self] in
+            guard self?.model.launchProgress == nil else { return false }
             self?.present()
             return self?.overlayWindow?.isVisible == true
         }
@@ -301,6 +314,7 @@ final class WorkspacePanelController: NSWindowController, NSWindowDelegate {
     }
 
     func stop() {
+        launchObserver?.cancel()
         triggers.stop()
         NotificationCenter.default.removeObserver(
             self,
