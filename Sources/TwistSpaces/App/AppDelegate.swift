@@ -48,7 +48,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = item
         configureStatusMenu()
         controlController?.present()
-        NativeDesktopSession.syncDisplays()
         languageObserver = LanguageSettings.shared.$selection.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
             self?.configureMainMenu()
             self?.configureStatusMenu()
@@ -139,12 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ApplicationUpdater.shared.isReplacing ? .terminateCancel : .terminateNow
     }
 
-    func applicationDidChangeScreenParameters(_ notification: Notification) {
-        NativeDesktopSession.syncDisplays()
-    }
-
     func applicationWillTerminate(_ notification: Notification) {
-        NativeDesktopSession.closeDisplays()
         workspaceController?.stop()
         projectTagController?.stop()
     }

@@ -2,36 +2,40 @@ import CoreGraphics
 import Testing
 @testable import TwistSpaces
 
-@Test func splitDesktopWaitsForActivationAndBothOriginalWindowsToLeave() {
+@Test func splitDesktopWaitsForSpaceChangeAndBothOriginalWindowsToLeave() {
     let start = ContinuousClock.now
-    var transition = DesktopTransition()
-    func step(_ ms: Int, active: Bool, onDesktop: Bool, originalVisible: Bool, revision: Int) -> DesktopTransition.Action {
-        transition.next(appActive: active, onTargetDesktop: onDesktop, originalVisible: originalVisible,
-                        revision: revision, now: start + .milliseconds(ms))
+    var transition = DesktopTransition(switchingFrom: 0)
+    func ready(_ ms: Int, _ revision: Int, visible: Bool = false, fullscreen: Bool = false) -> Bool {
+        transition.ready(revision: revision, originalVisible: visible, fullscreen: fullscreen,
+                         now: start + .milliseconds(ms))
     }
-    #expect(step(0, active: false, onDesktop: false, originalVisible: true, revision: 0) == .activate)
-    #expect(step(50, active: false, onDesktop: false, originalVisible: true, revision: 0) == .wait)
-    #expect(step(100, active: true, onDesktop: false, originalVisible: true, revision: 0) == .selectWindow)
-    #expect(step(200, active: true, onDesktop: true, originalVisible: true, revision: 1) == .wait)
-    #expect(step(300, active: true, onDesktop: true, originalVisible: false, revision: 1) == .wait)
-    #expect(step(400, active: true, onDesktop: true, originalVisible: false, revision: 2) == .wait)
-    #expect(step(500, active: true, onDesktop: true, originalVisible: false, revision: 2) == .ready)
+    #expect(!ready(0, 0))
+    #expect(!ready(300, 0))
+    #expect(!ready(400, 1, visible: true))
+    #expect(!ready(600, 1))
+    #expect(!ready(800, 1, fullscreen: true))
+    #expect(!ready(900, 1))
+    #expect(!ready(1100, 2))
+    #expect(ready(1300, 2))
 }
 
-@Test func ordinaryDesktopDoesNotTakeFocusAndUnchangedSplitCannotReportSuccess() {
+@Test func ordinaryDesktopDoesNotRequireSpaceChangeOrAppActivation() {
     let start = ContinuousClock.now
-    var ordinary = DesktopTransition()
-    var split = DesktopTransition()
-    let first = ordinary.next(appActive: false, onTargetDesktop: true, originalVisible: false, revision: 0, now: start)
-    let ready = ordinary.next(appActive: false, onTargetDesktop: true, originalVisible: false, revision: 0,
-                              now: start + .milliseconds(100))
-    #expect(first == .wait)
-    #expect(ready == .ready)
-    for seconds in 0...5 {
-        let result = split.next(appActive: true, onTargetDesktop: false, originalVisible: true,
-                                revision: 0, now: start + .seconds(seconds))
-        #expect(result == (seconds == 0 ? .selectWindow : .wait))
-    }
+    var ordinary = DesktopTransition(switchingFrom: nil)
+    let first = ordinary.ready(revision: 0, originalVisible: false, fullscreen: false, now: start)
+    let stable = ordinary.ready(revision: 0, originalVisible: false, fullscreen: false, now: start + .milliseconds(200))
+    #expect(!first)
+    #expect(stable)
+}
+
+@Test func firstOrdinaryDesktopFollowsDisplayOrderAndExcludesFullscreenApps() {
+    let labels = DesktopLabels(desktop: "Desktop", numbered: "Desktop %@", actions: ["exit to %@", "select %@"])
+    #expect(labels.firstDesktop(in: ["exit to full screen Desktop 1", "exit to Desktop 4", "Desktop 2"]) == 1)
+    #expect(labels.firstDesktop(in: ["Cursor & Codex", "select Desktop"]) == 1)
+    #expect(labels.firstDesktop(in: ["Desktop Manager", "add desktop", "exit to full screen Cursor"]) == nil)
+    let chinese = DesktopLabels(desktop: "桌面", numbered: "桌面%@", actions: ["退出到“%@”", "选择“%@”"])
+    #expect(chinese.firstDesktop(in: ["退出到全屏幕“桌面1”", "退出到“桌面 3”", "桌面1"]) == 1)
+    #expect(chinese.firstDesktop(in: ["桌面2", "桌面1"]) == 0)
 }
 
 @Test @MainActor func supportedWindowCreationRemainsPreferred() async throws {

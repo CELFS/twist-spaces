@@ -12,7 +12,7 @@ enum NativeWorkspaceOpening {
         defer { desktop?.close() }
         if action == .newWindows {
             let target = try validateNewWindowTarget(target)
-            desktop = try NativeDesktopSession(target: target)
+            desktop = NativeDesktopSession(target: target)
             progress?(WorkspaceLaunchProgress(workspaceName: workspace.name, target: target, phase: .openingWindows,
                                               preparingDesktop: true))
         }

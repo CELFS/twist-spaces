@@ -75,10 +75,11 @@ extension NewWindowService {
                     } else {
                         if let targetBounds {
                             try await prepareForSplit(windows, display: targetBounds,
-                                                      minimumWindowAge: minimumWindowAge, progress: progress)
+                                                      minimumWindowAge: minimumWindowAge, progress: progress, phase: &phase)
                         }
                         // Never dismantle an existing fullscreen workspace to reuse one of its windows.
                         for window in windows {
+                            phase = "check fullscreen id=\(window.windowID)"
                             if try await fullscreenState(window) { throw NativeSplitError.alreadyFullscreen }
                         }
                         await progress?(.creatingSplit)
@@ -116,7 +117,9 @@ extension NewWindowService {
                confirmedPair(first, second) == nil {
                 await rollbackCreatedFullscreenWindows(windows)
             }
-            Logger(subsystem: "local.twist-spaces", category: "NativeSplit").error("Split failed phase=\(phase, privacy: .public) elapsed=\(String(describing: started.duration(to: .now)), privacy: .public) confirmed=\(pairConfirmed)")
+            let reason = (error as? NativeSplitError)?.rawValue ?? (error as? NewWindowError)?.rawValue
+                ?? (error is CancellationError ? "cancelled" : String(describing: type(of: error)))
+            Logger(subsystem: "local.twist-spaces", category: "NativeSplit").error("Split failed phase=\(phase, privacy: .public) reason=\(reason, privacy: .public) elapsed=\(String(describing: started.duration(to: .now)), privacy: .public) confirmed=\(pairConfirmed)")
             throw error
         }
     }
@@ -202,17 +205,20 @@ extension NewWindowService {
 
     private func prepareForSplit(_ windows: [CapturedWindow], display: CGRect,
                                  minimumWindowAge: TimeInterval,
-                                 progress: WorkspaceLaunchPhaseHandler?) async throws {
+                                 progress: WorkspaceLaunchPhaseHandler?, phase: inout String) async throws {
         // A new AX window can exist before an Electron or AppKit content tree is ready. Do not
         // take focus or enter fullscreen until its exact WindowServer identity has stayed stable.
         for window in windows where window.origin == .created {
+            phase = "stabilize id=\(window.windowID)"
             try await waitForStableWindow(window, requireWindowed: true, minimumAge: minimumWindowAge)
         }
         // Report the phase before the first state-changing AX write.
         await progress?(.arrangingWindows)
         for (index, window) in windows.enumerated() {
-            guard let frame = NativeAX.frame(window.element) else { throw NativeSplitError.windowMissing }
+            phase = "read placement id=\(window.windowID)"
+            let frame = try await placementFrame(window)
             if !NativeSplitGeometry.isOnDisplay(frame, display: display) {
+                phase = "place id=\(window.windowID)"
                 guard window.origin == .created else { throw NativeSplitError.windowPlacementUnavailable }
                 var point = NativeSplitGeometry.placementOrigin(frame, display: display, cascade: index)
                 guard let value = AXValueCreate(.cgPoint, &point) else { throw NativeSplitError.windowPlacementUnavailable }
@@ -222,6 +228,18 @@ extension NewWindowService {
                 try await waitForStableWindow(window, display: display, requireWindowed: true)
             }
         }
+    }
+
+    private func placementFrame(_ window: CapturedWindow) async throws -> CGRect {
+        let observation = WindowObservation(timeout: .seconds(2))
+        repeat {
+            try Task.checkCancellation()
+            guard await isCurrent(window.application) else { throw NativeSplitError.windowMissing }
+            guard let ids = windowServerIDs(for: window.application.pid) else { continue }
+            guard ids.contains(window.windowID) else { throw NativeSplitError.windowMissing }
+            if let frame = NativeAX.frame(window.element), frame.width > 0, frame.height > 0 { return frame }
+        } while try await observation.wait(forEvents: true)
+        throw NativeSplitError.windowNotReady
     }
 
     private func visibleBeforeTiling(_ windows: [CapturedWindow], display: CGRect?) async throws -> Set<CGWindowID> {
@@ -270,13 +288,14 @@ extension NewWindowService {
         _ = AXUIElementSetMessagingTimeout(app, 0.5)
         var samples = StableWindowFrames()
         var requestedFocus = false
+        var lastVisible = false
         var normalized = false
-        try await desktop?.ensureActive()
         let observation = WindowObservation(timeout: .seconds(9), interval: .milliseconds(200))
         repeat {
             try Task.checkCancellation()
             guard await isCurrent(window.application) else { throw NativeSplitError.windowMissing }
             let visible = NativeWindowIdentity.isVisible(id, pid: window.application.pid, in: windowEntries(onScreen: true))
+            lastVisible = visible
             let fullscreen = requireWindowed ? NativeAX.fullscreen(window.element) : false
             if fullscreen == true, !normalized, window.origin == .created {
                 try await normalizeCreatedWindow(window)
@@ -313,7 +332,7 @@ extension NewWindowService {
                 try await focus(window)
             }
         } while try await observation.wait(forEvents: true)
-        Logger(subsystem: "local.twist-spaces", category: "NativeSplit").error("Window not ready id=\(id) requestedFocus=\(requestedFocus)")
+        Logger(subsystem: "local.twist-spaces", category: "NativeSplit").error("Window not ready id=\(id) visible=\(lastVisible) requestedFocus=\(requestedFocus) normalized=\(normalized)")
         throw NativeSplitError.windowNotReady
     }
 

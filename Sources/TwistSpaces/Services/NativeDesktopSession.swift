@@ -3,106 +3,37 @@ import ApplicationServices
 import OSLog
 
 struct DesktopTransition {
-    enum Action: Equatable { case activate, selectWindow, wait, ready }
-
-    private var activationRequested = false
-    private var windowSelected = false
+    let switchingFrom: Int?
     private var stable: (revision: Int, since: ContinuousClock.Instant)?
 
-    mutating func next(appActive: Bool, onTargetDesktop: Bool, originalVisible: Bool,
-                       revision: Int, now: ContinuousClock.Instant = .now) -> Action {
-        if onTargetDesktop && !originalVisible {
-            if let stable, stable.revision == revision {
-                return stable.since.duration(to: now) >= .milliseconds(100) ? .ready : .wait
-            }
+    init(switchingFrom: Int?) {
+        self.switchingFrom = switchingFrom
+    }
+
+    mutating func ready(revision: Int, originalVisible: Bool, fullscreen: Bool,
+                        now: ContinuousClock.Instant = .now) -> Bool {
+        guard switchingFrom != revision, !originalVisible, !fullscreen else {
+            stable = nil
+            return false
+        }
+        guard let stable, stable.revision == revision else {
             stable = (revision, now)
-            return .wait
+            return false
         }
-        stable = nil
-        if !appActive && !activationRequested {
-            activationRequested = true
-            return .activate
-        }
-        if appActive && !windowSelected {
-            windowSelected = true
-            return .selectWindow
-        }
-        return .wait
+        return stable.since.duration(to: now) >= .milliseconds(200)
     }
 }
 
-// Unlike the floating HUD, this ordinary window belongs to one desktop on the requested display.
-// Activating it lets macOS select a desktop without changing either member of an existing split.
 @MainActor
 final class NativeDesktopSession {
-    private final class DesktopWindow: NSWindow {
-        var selecting = false
-        override var canBecomeKey: Bool { selecting }
-        override var canBecomeMain: Bool { selecting }
-
-        init(screen: NSScreen) {
-            let frame = NSRect(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY, width: 2, height: 2)
-            super.init(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-            collectionBehavior = [.primary, .managed, .fullScreenNone, .ignoresCycle]
-            animationBehavior = .none
-            isReleasedWhenClosed = false
-            isExcludedFromWindowsMenu = true
-            isRestorable = false
-            ignoresMouseEvents = true
-            isOpaque = false
-            hasShadow = false
-            backgroundColor = .clear
-            orderBack(nil)
-        }
-
-        func select() {
-            selecting = true
-            makeKeyAndOrderFront(nil)
-            makeMain()
-        }
-
-        func park() {
-            if isKeyWindow { resignKey() }
-            if isMainWindow { resignMain() }
-            selecting = false
-            orderBack(nil)
-        }
-    }
-
-    // Establish a real Space association while the control window is on the desktop.
-    // Creating a window only after entering Split View leaves its destination up to AppKit.
-    private static var desktops: [CGDirectDisplayID: DesktopWindow] = [:]
-
-    static func syncDisplays() {
-        let screens = NSScreen.screens
-        let ids = Set(screens.compactMap { NativeDisplayTarget(screen: $0)?.displayID })
-        for id in Set(desktops.keys).subtracting(ids) {
-            desktops.removeValue(forKey: id)?.close()
-        }
-        for screen in screens {
-            guard let id = NativeDisplayTarget(screen: screen)?.displayID else { continue }
-            if let existing = desktops[id], screen.frame.contains(existing.frame) { continue }
-            desktops[id]?.close()
-            desktops[id] = DesktopWindow(screen: screen)
-        }
-    }
-
-    static func closeDisplays() {
-        for window in desktops.values { window.close() }
-        desktops.removeAll()
-    }
-
     let target: NativeDisplayTarget
-    private var anchor: DesktopWindow
     private var originalFullscreen = Set<CGWindowID>()
     private var spaceObserver: NSObjectProtocol?
     private var spaceRevision = 0
+    private var verifiedRevision: Int?
 
-    init(target: NativeDisplayTarget) throws {
-        if Self.desktops[target.displayID] == nil { Self.syncDisplays() }
-        guard let window = Self.desktops[target.displayID] else { throw NativeSplitError.targetDisplayUnavailable }
+    init(target: NativeDisplayTarget) {
         self.target = target
-        anchor = window
         spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -111,72 +42,81 @@ final class NativeDesktopSession {
         }
     }
 
+    // System presentation reflects the foreground app, not every attached display.
+    private var fullscreenOwner: pid_t? {
+        guard NSApplication.shared.currentSystemPresentationOptions.contains(.fullScreen),
+              NSScreen.screens.count == 1 || NativeDisplayTarget(screen: NSScreen.main)?.displayID == target.displayID
+        else { return nil }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
     func prepare() async throws {
         guard let bounds = target.activeBounds() else { throw NativeSplitError.targetDisplayUnavailable }
-        originalFullscreen = await NewWindowService.shared.visibleFullscreenIDs(on: bounds)
+        let revision = spaceRevision
+        let owner = fullscreenOwner
+        originalFullscreen = try await NewWindowService.shared.visibleFullscreenIDs(on: bounds, fullscreenOwner: owner)
         try Task.checkCancellation()
+        guard revision == spaceRevision else { throw NativeSplitError.windowPlacementUnavailable }
         // A display can have several ordinary desktops. Keep the one the user is working on.
-        if originalFullscreen.isEmpty, !isActive, let screen = anchor.screen,
-           NativeDisplayTarget(screen: screen)?.displayID == target.displayID {
-            let local = DesktopWindow(screen: screen)
-            if local.isOnActiveSpace && local.isVisible {
-                anchor.close()
-                anchor = local
-                Self.desktops[target.displayID] = local
-            } else {
-                local.close()
-            }
+        let switchRequired = owner != nil || !originalFullscreen.isEmpty
+        #if DEBUG
+        Logger(subsystem: "local.twist-spaces", category: "NativeSplit").notice("Prepare desktop display=\(self.target.displayID) original=\(self.originalFullscreen.count) systemFullscreen=\(owner != nil) switching=\(switchRequired)")
+        #endif
+        if switchRequired {
+            try await NewWindowService.shared.selectFirstDesktop(on: target)
         }
-        try await ensureActive()
+        try await verifyDesktop(switchingFrom: switchRequired ? revision : nil)
     }
 
     var isActive: Bool {
-        anchor.isVisible && anchor.isOnActiveSpace && NativeDisplayTarget(screen: anchor.screen)?.displayID == target.displayID
+        verifiedRevision == spaceRevision && fullscreenOwner == nil && target.activeBounds() != nil
     }
 
     func ensureActive() async throws {
         try Task.checkCancellation()
-        guard target.activeBounds() != nil else { throw NativeSplitError.targetDisplayUnavailable }
+        if isActive {
+            let originalVisible = await NewWindowService.shared.anyVisible(originalFullscreen)
+            if !originalVisible && isActive { return }
+        }
+        // An application can change Spaces during launch. Revalidate without sending another command.
+        try await verifyDesktop(switchingFrom: nil)
+    }
+
+    private func verifyDesktop(switchingFrom: Int?) async throws {
         let service = NewWindowService.shared
         let observation = WindowObservation(timeout: .seconds(5))
-        var transition = DesktopTransition()
+        var transition = DesktopTransition(switchingFrom: switchingFrom)
         var oldSpaceVisible = false
-        let app = NSApplication.shared
+        var fullscreen = false
+        verifiedRevision = nil
         repeat {
-            guard target.activeBounds() != nil, Self.desktops[target.displayID] === anchor else {
-                throw NativeSplitError.targetDisplayUnavailable
-            }
+            try Task.checkCancellation()
+            guard let bounds = target.activeBounds() else { throw NativeSplitError.targetDisplayUnavailable }
             let revision = spaceRevision
             oldSpaceVisible = await service.anyVisible(originalFullscreen)
-            try Task.checkCancellation()
-            guard revision == spaceRevision else { continue }
-            let action = transition.next(appActive: app.isActive, onTargetDesktop: isActive,
-                                         originalVisible: oldSpaceVisible, revision: revision)
-            switch action {
-            case .activate:
-                anchor.selecting = true
-                app.activate()
-            case .selectWindow:
-                anchor.select()
-            case .ready:
-                #if DEBUG
-                if anchor.selecting {
-                    Logger(subsystem: "local.twist-spaces", category: "NativeSplit").notice("Desktop ready display=\(self.target.displayID) fullscreen=\(self.originalFullscreen.count) changes=\(revision)")
-                }
-                #endif
-                return
-            case .wait:
-                break
+            fullscreen = fullscreenOwner != nil
+            if !oldSpaceVisible, !fullscreen, revision != switchingFrom {
+                fullscreen = try await !service.visibleFullscreenIDs(on: bounds).isEmpty
             }
+            try Task.checkCancellation()
+            fullscreen = fullscreen || fullscreenOwner != nil
+            guard revision == spaceRevision,
+                  transition.ready(revision: revision, originalVisible: oldSpaceVisible, fullscreen: fullscreen)
+            else { continue }
+            verifiedRevision = revision
+            #if DEBUG
+            Logger(subsystem: "local.twist-spaces", category: "NativeSplit").notice("Desktop ready display=\(self.target.displayID) fullscreen=\(self.originalFullscreen.count) changes=\(revision)")
+            #endif
+            return
         } while try await observation.wait(forEvents: true)
-        Logger(subsystem: "local.twist-spaces", category: "NativeSplit").error("Desktop unavailable display=\(self.target.displayID) fullscreen=\(self.originalFullscreen.count) changes=\(self.spaceRevision) active=\(app.isActive) onDesktop=\(self.isActive) originalVisible=\(oldSpaceVisible) key=\(self.anchor.isKeyWindow)")
+        Logger(subsystem: "local.twist-spaces", category: "NativeSplit").error("Desktop unavailable display=\(self.target.displayID) fullscreen=\(fullscreen) changes=\(self.spaceRevision) originalVisible=\(oldSpaceVisible)")
         throw NativeSplitError.windowPlacementUnavailable
     }
 
     func close() {
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
         spaceObserver = nil
-        if anchor.selecting, Self.desktops[target.displayID] === anchor { anchor.park() }
+        verifiedRevision = nil
     }
 }
 
@@ -191,20 +131,28 @@ extension NewWindowService {
         }
     }
 
-    func visibleFullscreenIDs(on display: CGRect) -> Set<CGWindowID> {
-        let entries = windowEntries(onScreen: true)
+    func visibleFullscreenIDs(on display: CGRect, fullscreenOwner: pid_t? = nil) throws -> Set<CGWindowID> {
+        guard let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] else { throw NewWindowError.readFailed }
+        var result = Set<CGWindowID>()
         let owners = Set(entries.compactMap { entry -> pid_t? in
             guard (entry[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
                   let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != getpid(),
                   let frame = bounds(of: entry), NativeSplitGeometry.isOnDisplay(frame, display: display),
                   NativeSplitGeometry.coversFullscreenHeight(frame, display: display) else { return nil }
+            if pid == fullscreenOwner, let id = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value {
+                result.insert(id)
+            }
             return pid
         })
-        var result = Set<CGWindowID>()
         for pid in owners {
+            try Task.checkCancellation()
             let app = AXUIElementCreateApplication(pid)
             _ = AXUIElementSetMessagingTimeout(app, 0.2)
-            guard let windows = NativeAX.value(app, kAXWindowsAttribute) as? [AXUIElement] else { continue }
+            var windows = NativeAX.value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            // The focused browser window can be available before it appears in AXWindows.
+            if let focused = NativeAX.element(app, kAXFocusedWindowAttribute),
+               !windows.contains(where: { CFEqual($0, focused) }) { windows.append(focused) }
             for window in windows {
                 _ = AXUIElementSetMessagingTimeout(window, 0.2)
                 guard NativeAX.fullscreen(window) == true, let frame = NativeAX.frame(window),
