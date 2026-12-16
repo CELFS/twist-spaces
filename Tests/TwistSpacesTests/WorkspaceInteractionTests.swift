@@ -305,12 +305,18 @@ private let assistantApp = SavedApplication(name: "Assistant", bundleIdentifier:
     defer { try? FileManager.default.removeItem(at: directory) }
     let reference = QuickLaunchModelReference()
     var opened: [URL] = []
-    let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, createWindow: { url in
+    let target = NativeDisplayTarget(displayID: 42, supportsIndependentSpaces: true)
+    let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, createWindow: { url, received, progress in
         opened.append(url)
         let current = try #require(reference.value)
+        #expect(received == target)
+        let update = WorkspaceLaunchProgress(workspaceName: editorApp.name, target: target, phase: .openingWindows,
+                                             preparingDesktop: true)
+        progress?(update)
+        #expect(current.launchProgress == update)
         #expect(current.isBusy)
         #expect(current.openingQuickLaunchID == editorApp.id)
-        await current.openQuickLaunchApplication(assistantApp)
+        await current.openQuickLaunchApplication(assistantApp, target: target)
         current.updateQuickLaunch { $0.setVisible(false, id: editorApp.id) }
         #expect(current.quickLaunchApplications == [editorApp, assistantApp])
     })
@@ -319,14 +325,15 @@ private let assistantApp = SavedApplication(name: "Assistant", bundleIdentifier:
     current.updateQuickLaunch { $0.add(editorApp); $0.add(assistantApp) }
     current.refreshApplications()
     #expect(Set(current.applications) == [editorApp, assistantApp])
-    await current.openQuickLaunchApplication(editorApp)
+    await current.openQuickLaunchApplication(editorApp, target: target)
+    #expect(current.launchProgress == nil)
     #expect(opened.map(\.path) == [editorApp.bundlePath])
     #expect(current.quickLaunchOutcome?.result == .startedOrCreated)
     #expect(!current.isBusy)
     #expect(current.openingQuickLaunchID == nil)
     #expect(current.results.isEmpty && current.selectedIDs.isEmpty && current.library.workspaces.isEmpty)
     current.updateQuickLaunch { $0.setVisible(false, id: assistantApp.id) }
-    await current.openQuickLaunchApplication(assistantApp)
+    await current.openQuickLaunchApplication(assistantApp, target: target)
     #expect(opened.count == 1)
 }
 

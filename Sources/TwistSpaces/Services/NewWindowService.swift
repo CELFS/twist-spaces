@@ -38,9 +38,10 @@ actor NewWindowService {
     private var nextWindowToken = 1
     var splitInProgress = false
 
-    func createWindow(in application: ApplicationSnapshot) async throws {
-        let token = try await createWindowToken(in: application)
-        release([token])
+    func createWindow(in application: ApplicationSnapshot, desktop: NativeDesktopSession) async throws {
+        let token = try await createWindowToken(in: application, desktop: desktop)
+        defer { release([token]) }
+        try await prepareCreatedWindow(token, desktop: desktop)
     }
 
     func createWindowToken(in application: ApplicationSnapshot,

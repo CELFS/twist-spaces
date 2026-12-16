@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct QuickLaunchSection: View {
+    @Environment(\.workspaceLaunchTargetResolver) private var launchTarget
     @ObservedObject var model: WorkspaceViewModel
     @ObservedObject var settings: PanelSettings
     let availableWidth: Double
@@ -34,7 +35,10 @@ struct QuickLaunchSection: View {
                         QuickLaunchApplicationButton(application: application, showName: settings.quickLaunchShowNames,
                                                      isOpening: model.openingQuickLaunchID == application.id,
                                                      result: model.quickLaunchOutcome?.application.id == application.id ? model.quickLaunchOutcome?.result : nil,
-                                                     open: { Task { await model.openQuickLaunchApplication(application) } },
+                                                     open: {
+                                                         let target = launchTarget.resolve()
+                                                         Task { await model.openQuickLaunchApplication(application, target: target) }
+                                                     },
                                                      hide: { model.updateQuickLaunch { $0.setVisible(false, id: application.id) } })
                             .disabled(model.isBusy)
                     }

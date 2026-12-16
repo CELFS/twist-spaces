@@ -148,7 +148,7 @@ import Testing
     var progressUpdates: [WorkspaceLaunchProgress] = []
     var fallbackCalls = 0
     let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in fallbackCalls += 1 },
-        createWindow: { _ in fallbackCalls += 1 }, openWorkspace: { group, urls, action, target, minimumAge, progress, _ in
+        createWindow: { _, _, _ in fallbackCalls += 1 }, openWorkspace: { group, urls, action, target, minimumAge, progress, _ in
             #expect(urls.count == 2)
             #expect(action == .newWindows)
             ratios.append(group.leftPercentage)

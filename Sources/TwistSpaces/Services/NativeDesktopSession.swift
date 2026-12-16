@@ -44,7 +44,7 @@ final class NativeDesktopSession {
         }
     }
 
-    func prepare() async throws {
+    func prepare(beforeSwitch: (() -> Void)? = nil) async throws {
         try Task.checkCancellation()
         let layout = try ManagedDisplaySpaces.read(on: target)
         destinationID = layout.destinationID
@@ -52,6 +52,7 @@ final class NativeDesktopSession {
         Logger(subsystem: "local.twist-spaces", category: "NativeSplit").notice("Prepare desktop display=\(self.target.displayID) current=\(layout.current.id) destination=\(layout.destinationID) switching=\(layout.requiresSwitch)")
         #endif
         if layout.requiresSwitch {
+            beforeSwitch?()
             try await NewWindowService.shared.selectFirstDesktop(on: target, layout: layout)
         }
         try await verifyDesktop(afterMissionControl: layout.requiresSwitch)

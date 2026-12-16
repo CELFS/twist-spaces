@@ -189,17 +189,20 @@ final class WorkspaceViewModel: ObservableObject {
         refreshApplications()
     }
 
-    func openQuickLaunchApplication(_ application: SavedApplication) async {
+    func openQuickLaunchApplication(_ application: SavedApplication, target: NativeDisplayTarget?) async {
         guard !isBusy, !ApplicationUpdater.shared.isReplacing,
               quickLaunchApplications.contains(where: { $0.id == application.id }) else { return }
         isBusy = true
         openingQuickLaunchID = application.id
         quickLaunchOutcome = nil
         defer {
+            launchProgress = nil
             openingQuickLaunchID = nil
             isBusy = false
         }
-        let result = await launcher.openSingleApplication(application)
+        let result = await launcher.openSingleApplication(application, target: target) { [weak self] update in
+            self?.launchProgress = update
+        }
         quickLaunchOutcome = (application, result)
     }
 }

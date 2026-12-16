@@ -64,7 +64,7 @@ private func group(_ id: Int) -> Workspace {
     var created: [URL] = []
     var activated = 0
     let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in activated += 1 },
-                                     createWindow: { created.append($0) })
+                                     createWindow: { url, _, _ in created.append(url) })
     let results = await launcher.open([group(1), group(2)], action: .newWindows)
     #expect(created.map(\.path) == [first.bundlePath, second.bundlePath, first.bundlePath, second.bundlePath])
     #expect(activated == 0)
@@ -75,7 +75,7 @@ private func group(_ id: Int) -> Workspace {
     var created = 0
     var activated = 0
     let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in activated += 1 },
-                                     createWindow: { _ in created += 1 })
+                                     createWindow: { _, _, _ in created += 1 })
     _ = await launcher.open([group(1), group(2)], action: .activate)
     #expect(activated == 2)
     #expect(created == 0)
@@ -84,8 +84,8 @@ private func group(_ id: Int) -> Workspace {
 @Test @MainActor func stoppedApplicationStartsOnceWithoutExtraNewWindow() async throws {
     var launched = 0
     var created = 0
-    let operation = NewWindowOperation(running: { _ in nil }, launch: { _ in launched += 1 }, create: { _ in created += 1 })
-    try await operation.open(URL(fileURLWithPath: first.bundlePath))
+    let operation = NewWindowOperation(running: { _ in nil }, launch: { _ in launched += 1 }, create: { _, _ in created += 1 })
+    try await operation.open(URL(fileURLWithPath: first.bundlePath), target: nil, progress: nil)
     #expect(launched == 1)
     #expect(created == 0)
 }
@@ -93,17 +93,40 @@ private func group(_ id: Int) -> Workspace {
 @Test @MainActor func runningApplicationCreatesWithoutRestartAndUnsupportedNeverFallsBack() async {
     var launched = 0
     var created = 0
+    let target = NativeDisplayTarget(displayID: CGMainDisplayID(), supportsIndependentSpaces: true)
+    var prepared: NativeDesktopSession?
     let operation = NewWindowOperation(running: { _ in
         ApplicationSnapshot(pid: 42, name: first.name, bundleIdentifier: first.bundleIdentifier, bundlePath: first.bundlePath)
-    }, launch: { _ in launched += 1 }, create: { _ in created += 1; throw NewWindowError.unsupported })
-    await #expect(throws: NewWindowError.unsupported) { try await operation.open(URL(fileURLWithPath: first.bundlePath)) }
+    }, launch: { _ in launched += 1 }, prepare: { desktop, _, _ in
+        #expect(desktop.target == target)
+        prepared = desktop
+    }, create: { _, desktop in
+        #expect(prepared === desktop)
+        created += 1
+        throw NewWindowError.unsupported
+    })
+    await #expect(throws: NewWindowError.unsupported) {
+        try await operation.open(URL(fileURLWithPath: first.bundlePath), target: target, progress: nil)
+    }
     #expect(launched == 0)
     #expect(created == 1)
 }
 
+@Test @MainActor func failedQuickLaunchPreparationDoesNotSendAWindowCommand() async {
+    let target = NativeDisplayTarget(displayID: CGMainDisplayID(), supportsIndependentSpaces: true)
+    let operation = NewWindowOperation(running: { _ in
+        ApplicationSnapshot(pid: 42, name: first.name, bundleIdentifier: first.bundleIdentifier, bundlePath: first.bundlePath)
+    }, launch: { _ in Issue.record("Unexpected application launch") }, prepare: { _, _, _ in
+        throw NativeSplitError.windowPlacementUnavailable
+    }, create: { _, _ in Issue.record("Unexpected window request") })
+    await #expect(throws: NativeSplitError.windowPlacementUnavailable) {
+        try await operation.open(URL(fileURLWithPath: first.bundlePath), target: target, progress: nil)
+    }
+}
+
 @Test @MainActor func failedCreationIsPerGroupAndNeverReportedAsSuccessful() async {
     var calls = 0
-    let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in }, createWindow: { _ in
+    let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in }, createWindow: { _, _, _ in
         calls += 1
         if calls == 1 { throw NewWindowError.unconfirmed }
     })
@@ -116,7 +139,7 @@ private func group(_ id: Int) -> Workspace {
 @Test @MainActor func missingAppBlocksAllNewWindowRequests() async {
     var calls = 0
     let launcher = WorkspaceLauncher(resolve: { _ in throw CocoaError(.fileNoSuchFile) }, launch: { _ in },
-                                     createWindow: { _ in calls += 1 })
+                                     createWindow: { _, _, _ in calls += 1 })
     let results = await launcher.open([group(1)], action: .newWindows)
     #expect(calls == 0)
     #expect(results[1]?.succeeded == false)
@@ -164,7 +187,7 @@ private func group(_ id: Int) -> Workspace {
     let store = WorkspaceStore(url: directory.appendingPathComponent("workspaces.json"))
     try store.save(WorkspaceLibrary(nextID: 2, workspaces: [group(1)]))
     var calls = 0
-    let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in calls += 1 }, createWindow: { _ in calls += 1 })
+    let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in calls += 1 }, createWindow: { _, _, _ in calls += 1 })
     let model = WorkspaceViewModel(store: store, launcher: launcher, catalog: { [] })
     model.toggleSelection(1)
     #expect(model.selectedIDs == [1])
@@ -186,11 +209,11 @@ private func group(_ id: Int) -> Workspace {
     var activated = 0
     var split = 0
     let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in activated += 1 },
-                                     createWindow: { created.append($0) }, openWorkspace: { _, _, _, _, _, _, _ in
+                                     createWindow: { url, _, _ in created.append(url) }, openWorkspace: { _, _, _, _, _, _, _ in
         split += 1
         return .splitApplied(50)
     })
-    #expect(await launcher.openSingleApplication(first) == .startedOrCreated)
+    #expect(await launcher.openSingleApplication(first, target: nil) == .startedOrCreated)
     #expect(created.map(\.path) == [first.bundlePath])
     #expect(activated == 0 && split == 0)
 }
@@ -199,10 +222,10 @@ private func group(_ id: Int) -> Workspace {
     var created = 0
     var activated = 0
     let launcher = WorkspaceLauncher(resolve: { URL(fileURLWithPath: $0.bundlePath) }, launch: { _ in activated += 1 },
-                                     createWindow: { _ in created += 1; throw NewWindowError.unsupported })
-    #expect(await launcher.openSingleApplication(first) == .failed(NewWindowError.unsupported.localizedDescription))
+                                     createWindow: { _, _, _ in created += 1; throw NewWindowError.unsupported })
+    #expect(await launcher.openSingleApplication(first, target: nil) == .failed(NewWindowError.unsupported.localizedDescription))
     #expect(created == 1 && activated == 0)
-    let missing = WorkspaceLauncher(resolve: { _ in throw CocoaError(.fileNoSuchFile) }, createWindow: { _ in created += 1 })
-    #expect(await missing.openSingleApplication(first) == .failed(L10n.text("quickLaunch.applicationMissing")))
+    let missing = WorkspaceLauncher(resolve: { _ in throw CocoaError(.fileNoSuchFile) }, createWindow: { _, _, _ in created += 1 })
+    #expect(await missing.openSingleApplication(first, target: nil) == .failed(L10n.text("quickLaunch.applicationMissing")))
     #expect(created == 1)
 }

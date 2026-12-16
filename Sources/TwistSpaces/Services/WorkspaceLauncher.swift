@@ -42,13 +42,13 @@ final class WorkspaceLauncher {
     static var system: WorkspaceLauncher { WorkspaceLauncher(openWorkspace: NativeWorkspaceOpening.open) }
     private let resolve: @MainActor (SavedApplication) throws -> URL
     private let launch: @MainActor (URL) async throws -> Void
-    private let createWindow: @MainActor (URL) async throws -> Void
+    private let createWindow: @MainActor (URL, NativeDisplayTarget?, WorkspaceLaunchProgressHandler?) async throws -> Void
     private let openWorkspace: (@MainActor (Workspace, [String: URL], WorkspaceOpenAction, NativeDisplayTarget?, TimeInterval, WorkspaceLaunchProgressHandler?, ProjectTagLaunchHandler?) async throws -> WorkspaceLaunchResult)?
 
     init(
         resolve: @escaping @MainActor (SavedApplication) throws -> URL = WorkspaceLauncher.applicationURL,
         launch: @escaping @MainActor (URL) async throws -> Void = WorkspaceLauncher.openApplication,
-        createWindow: @escaping @MainActor (URL) async throws -> Void = { try await NewWindowOperation().open($0) },
+        createWindow: @escaping @MainActor (URL, NativeDisplayTarget?, WorkspaceLaunchProgressHandler?) async throws -> Void = NewWindowOperation().open,
         openWorkspace: (@MainActor (Workspace, [String: URL], WorkspaceOpenAction, NativeDisplayTarget?, TimeInterval, WorkspaceLaunchProgressHandler?, ProjectTagLaunchHandler?) async throws -> WorkspaceLaunchResult)? = nil
     ) {
         self.resolve = resolve
@@ -76,13 +76,14 @@ final class WorkspaceLauncher {
         _ = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
     }
 
-    func openSingleApplication(_ application: SavedApplication) async -> WorkspaceLaunchResult {
+    func openSingleApplication(_ application: SavedApplication, target: NativeDisplayTarget?,
+                               progress: WorkspaceLaunchProgressHandler? = nil) async -> WorkspaceLaunchResult {
         let url: URL
         do { url = try resolve(application) }
         catch { return .failed(L10n.text("quickLaunch.applicationMissing")) }
         // A single-app request never enters workspace matching, Split View, or ratio adjustment.
         do {
-            try await createWindow(url)
+            try await createWindow(url, target, progress)
             return .startedOrCreated
         } catch { return .failed(error.localizedDescription) }
     }
@@ -129,7 +130,7 @@ final class WorkspaceLauncher {
                 // Each side of each group owns a request, even when groups share the same application.
                 for application in workspace.applications {
                     guard let url = resolved[application.id] else { continue }
-                    do { try await createWindow(url) }
+                    do { try await createWindow(url, target, progress) }
                     catch { failures.append("\(application.name): \(error.localizedDescription)") }
                 }
                 results[workspace.id] = failures.isEmpty ? .startedOrCreated : .failed(failures.joined(separator: "\n"))
